@@ -3788,6 +3788,7 @@ fn derive_prepared(
         pages,
         &prepared.primitives,
     );
+    // (legal-structure's replay example).
     let structure_graph = legal_pdf_support::profile::measure("derive.structure_graph", || {
         legal_pdf_core::structure_analysis().resolve_structure_graph(
             identity.document_id,
