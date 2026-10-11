@@ -13,8 +13,13 @@
 
 mod compositions;
 mod lexicon;
+mod model;
+mod outline;
 mod witness;
 
 pub use compositions::{compositions, compositions_sha256, Compositions, Decision};
+pub use model::{parent_model, unit_kinds, UNIT_KINDS};
+pub use outline::{compose_outline, Pair, PAIR_NAMES};
 pub use witness::{witnesses, Context, Row, Table, NAMES};
+
 
