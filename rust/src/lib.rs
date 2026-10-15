@@ -46,3 +46,8 @@ pub use legal_pdf_support::{
 };
 #[cfg(any(feature = "ppdoc-full", feature = "ppdoc-openvino"))]
 pub use legal_pdf_support::{PPDocBackend, PPDocDetection, PPDocLayout, PPDocOptions};
+
+#[cfg(feature = "pdf")]
+
+#[cfg(feature = "pdf")]
+

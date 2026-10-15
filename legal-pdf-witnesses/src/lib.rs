@@ -14,12 +14,22 @@
 mod compositions;
 mod lexicon;
 mod model;
+mod numbering;
 mod outline;
+mod profile;
+mod scopes;
+mod spans;
 mod witness;
 
 pub use compositions::{compositions, compositions_sha256, Compositions, Decision};
-pub use model::{parent_model, unit_kinds, UNIT_KINDS};
-pub use outline::{compose_outline, Pair, PAIR_NAMES};
-pub use witness::{witnesses, Context, Row, Table, NAMES};
+pub use model::{parent_model, span_model};
+pub use outline::{
+};
+pub use witness::{bind_source_fragments, source_witnesses, witnesses, Context, Row, Table, NAMES};
 
 
+
+pub use scopes::{
+};
+
+mod membership;
