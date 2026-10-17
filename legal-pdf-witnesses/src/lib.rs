@@ -18,7 +18,7 @@ mod witness;
 
 pub use compositions::{compositions, compositions_sha256, Compositions, Decision};
 pub use outline::{assemble_outline, Context as OutlineContext};
-pub use witness::{bind_source_fragments, source_witnesses, witnesses, Context, Row, Table, NAMES};
+pub use witness::{witnesses, Context, Row, Table, NAMES};
 
 
 
