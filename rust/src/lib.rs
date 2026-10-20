@@ -18,7 +18,11 @@ pub use contract::{
 pub use engine::RecognitionProgress;
 #[cfg(feature = "pdf")]
 #[doc(hidden)]
-pub use engine::corpus_check_cached_extraction;
+#[cfg(feature = "ocr")]
+#[doc(hidden)]
+#[cfg(feature = "pdf")]
+#[doc(hidden)]
+pub use legal_pdf_extraction::ExtractedPdf;
 #[cfg(feature = "pdf")]
 pub use legal_pdf_core::model::*;
 #[cfg(feature = "pdf")]
