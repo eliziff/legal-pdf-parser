@@ -20,5 +20,34 @@ pub use compositions::{compositions, compositions_sha256, Compositions, Decision
 pub use outline::{assemble_outline, Context as OutlineContext};
 pub use witness::{list_lead_in, witnesses, Context, Row, Table, NAMES};
 
+/// What the structure stage read while a `capture` ran: every witness table, by stage, and the
+/// outline's own evidence: each bookmarked heading line's parent heading line (`None`: at the top)
+/// and each heading line's level on the document's ladder.
+#[derive(Default)]
+pub struct Captured {
+    pub witnesses: Vec<(String, Row)>,
+    pub navigation: std::collections::HashMap<String, Option<String>>,
+    pub heading_levels: std::collections::HashMap<String, usize>,
+}
+
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Captured>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `read`, keeping what the structure stage reads on this thread meanwhile: each line's
+pub fn capture<R>(read: impl FnOnce() -> R) -> (R, Captured) {
+    CAPTURED.with(|captured| *captured.borrow_mut() = Some(Captured::default()));
+    let result = read();
+    (result, CAPTURED.with(|captured| captured.borrow_mut().take()).unwrap_or_default())
+}
+
+fn keep(add: impl FnOnce(&mut Captured)) {
+    CAPTURED.with(|captured| {
+        if let Some(captured) = captured.borrow_mut().as_mut() {
+            add(captured);
+        }
+    });
+}
+
 
 
