@@ -22,6 +22,9 @@ pub use engine::RecognitionProgress;
 #[doc(hidden)]
 #[cfg(feature = "ocr")]
 #[doc(hidden)]
+#[cfg(feature = "ocr")]
+#[cfg(feature = "ocr")]
+pub use legal_pdf_ocr::render_gray_pages;
 #[cfg(feature = "pdf")]
 #[doc(hidden)]
 pub use legal_pdf_extraction::ExtractedPdf;

@@ -560,6 +560,7 @@ impl legal_pdf_core::PdfOcrProvider for PinnedRecognition {
 
 
 
+
 fn build_document(
     source_name: String,
     source_hash: &str,
