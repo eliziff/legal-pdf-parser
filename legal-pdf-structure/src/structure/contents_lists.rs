@@ -8,7 +8,7 @@
 //! stands only when its titles recur later in the document, in order, on later pages, or point to
 //! where they recur (its locators the page labels or the paragraph numbers there). A word index is
 
-use super::bookmarks::normalize_title;
+use super::headings::bookmarks::normalize_title;
 use legal_pdf_core::{layout_analysis, Line, Page};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -375,7 +375,7 @@ pub(super) fn read(pages: &[Page], table_lines: &HashSet<String>, embedded: &[Op
                 let mut since = listed[0];
                 for &r in &listed {
                     let between: Vec<&Row> = rows[since..r].iter().filter(|row| row.locator.is_none() && !row.title.is_empty()).collect();
-                    let wraps = if super::heading_rules::numbered(&rows[r].title) { 0 } else { between.len().min(3) };
+                    let wraps = if super::headings::rules::numbered(&rows[r].title) { 0 } else { between.len().min(3) };
                     let (apart, wrapped) = between.split_at(between.len() - wraps);
                     for row in apart {
                         lists.entries.push(Entry { title: row.title.clone(), locator: None, left: row.lines[0].bbox[0], page_index: page.index });
