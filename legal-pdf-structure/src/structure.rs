@@ -1314,7 +1314,6 @@ fn derive_prepared(
         pages,
         &prepared.primitives.contexts.constituent_starts,
     ));
-    // (legal-structure's replay example).
     let source_fragments = resolution.index.source_fragments();
     let pages: &[Page] = pages;
     let document_id = identity.document_id.clone();
