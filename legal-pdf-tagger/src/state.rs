@@ -154,45 +154,15 @@ pub struct Unit {
     pub document_type: Option<String>,
 }
 
-/// The documents whose numbered body units are provisions.
-const INSTRUMENTS: [&str; 2] = ["contract", "legislation"];
-
-/// The documents that set out others' instruments.
-const QUOTING: [&str; 3] = ["judgment", "submission", "article"];
-
-/// Each unit's region as scored: the region of its first typed line, except that in an authored
-/// a document typed contract or legislation is a provision. The page pass is never asked which
-/// body units are provisions; it follows from the document's type and the unit's number, which
-/// two authorings agree on far more often than on that call. A provision the page pass read in a
-/// judgment, submission or article is an instrument set out in it, a quote; elsewhere (a schedule
-/// tagger's decoded one) keeps its regions as given.
+/// numbered body unit is by the document's type (a provision in a contract or legislation, a quote
 ///
-/// provisions at depth N or shallower are its headings (a PDF export's outline of a contract).
+/// or shallower are headings (a PDF export's outline of a contract).
 pub fn regions(prediction: &Prediction) -> Vec<&str> {
     static AS_HEADINGS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let typed = prediction.units.iter().any(|u| u.document_type.is_some());
-    let texts: HashMap<&str, Vec<char>> = prediction.lines.iter()
-        .map(|l| (l.id.as_str(), l.corrected.as_deref().unwrap_or(&l.text).chars().collect()))
-        .collect();
-    let printed = |span: &SourceSpan| texts.get(span.line_id.as_str())
-        .and_then(|t| t.get(span.start..span.end.min(t.len())))
-        .is_some_and(|marker| marker.iter().any(|c| c.is_alphanumeric()));
-    let (mut instrument, mut quoting) = (false, false);
     prediction.units.iter().map(|unit| {
-        if let Some(kind) = &unit.document_type {
-            instrument = INSTRUMENTS.contains(&kind.as_str());
-            quoting = QUOTING.contains(&kind.as_str());
-        }
         let region = prediction.typed[unit.lines[0]].region.as_str();
-        if !typed || !matches!(region, "text" | "list_item" | "provision") {
-            return region;
-        }
-        let numbered = unit.lines.iter().any(|&n| prediction.typed[n].markers.iter().flatten().any(printed));
-        match (instrument, numbered, region) {
-            (true, true, _) if as_headings.is_some_and(|deepest| unit.depth.is_some_and(|depth| depth <= deepest)) => "heading",
-            (true, true, _) => "provision",
-            (true, false, "provision") => "text",
-            (false, _, "provision") if quoting => "quote",
+        match as_headings {
+            Some(deepest) if region == "provision" && unit.depth.is_some_and(|depth| depth <= deepest) => "heading",
             _ => region,
         }
     }).collect()
