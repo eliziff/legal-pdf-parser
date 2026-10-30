@@ -3,7 +3,6 @@
 //! stream, or resumes an earlier unit (pointed at); the unit a unit falls under (pointed at); and
 use crate::alignment::Alignment;
 use crate::state::{block_id, Prediction, State};
-use legal_structure::{LayoutAnalysis};
 use crate::{SourceSpan};
 use regex::Regex;
 use serde_json::Value;
@@ -606,7 +605,7 @@ fn leading_marker(text: &[char]) -> Option<(usize, usize)> {
         return None;
     }
     let token: String = text[start..i].iter().collect();
-    legal_structure::STRUCTURE_ANALYSIS.numbering_marker(token.trim(), None).map(|_| (start, i))
+    legal_pdf_core::layout_analysis().numbering_marker(token.trim(), None).map(|_| (start, i))
 }
 
 /// opens a unit opens one; one that continues joins the unit open in its stream; one that resumes
