@@ -14,6 +14,7 @@
 //!   in turn (out of fold), or both together where LEGALPDF_TRANSITION_FOLDS_AVERAGE is set;
 //! - LEGALPDF_TRANSITION_RANKER, a ranker forest (one score per candidate's `RANKED` features);
 //! - LEGALPDF_TRANSITION_BEAM, how many whole readings a beam keeps (1, greedy, by default);
+//! - LEGALPDF_TRANSITION_EMIT: the parse's output is the transition parser's structure (`emit`).
 
 use super::*;
 
@@ -23,6 +24,7 @@ mod machine;
 pub(crate) use machine::*;
 mod trees;
 use trees::Forest;
+mod emit;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -50,6 +52,7 @@ struct Settings {
     ranker: Option<Forest>,
     labels: Option<PathBuf>,
     beam: usize,
+    emit: bool,
 }
 
 fn settings() -> &'static Settings {
@@ -70,6 +73,7 @@ fn settings() -> &'static Settings {
             local,
             ranker: var("LEGALPDF_TRANSITION_RANKER").and_then(|path| forest(path, RANKED, 1)),
             beam: std::env::var("LEGALPDF_TRANSITION_BEAM").ok().and_then(|w| w.parse().ok()).unwrap_or(1),
+            emit: std::env::var_os("LEGALPDF_TRANSITION_EMIT").is_some(),
         }
     })
 }
@@ -77,6 +81,11 @@ fn settings() -> &'static Settings {
 /// Whether the transition parser runs on this parse.
 pub(crate) fn enabled() -> bool {
     let s = settings();
+}
+
+/// Whether the transition parser's reading is the parse's output (LEGALPDF_TRANSITION_EMIT).
+pub(crate) fn emitting() -> bool {
+    settings().emit
 }
 
 
@@ -119,14 +128,9 @@ fn classes_of(state: &State, line: &LineView, local: &Local) -> Vec<usize> {
     classes
 }
 
-/// One document parsed: its lines' moves in reading order (greedily, or by a beam of whole readings
-/// where LEGALPDF_TRANSITION_BEAM says how wide), and (dumping) what the scorer is fitted on.
-pub(crate) fn run(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sha256: &str) {
-    let s = settings();
-    let table = LineTable::read(pages, slots, evidence, fences);
-    let n = table.order.len();
-    let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
-    let views: Vec<LineView> = (0..n).map(|k| {
+/// Each line as the state reads it, in reading order.
+fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, table: &'a LineTable) -> Vec<LineView<'a>> {
+    (0..table.order.len()).map(|k| {
         let slot = table.order[k];
         let at = slot.index();
         LineView {
@@ -139,7 +143,22 @@ pub(crate) fn run(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &F
             references: &table.references[k],
             place: k as u32,
         }
-    }).collect();
+    }).collect()
+}
+
+/// One document parsed: its lines read (`LineTable`) and the moves they make in reading order
+/// (greedily, or by a beam of whole readings where LEGALPDF_TRANSITION_BEAM says how wide); and, as
+pub(crate) fn run(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sha256: &str) -> (LineTable, Vec<Move>) {
+    let table = LineTable::read(pages, slots, evidence, fences);
+    let moves = parse(pages, slots, evidence, fences, sha256, &table);
+    (table, moves)
+}
+
+fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sha256: &str, table: &LineTable) -> Vec<Move> {
+    let s = settings();
+    let n = table.order.len();
+    let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
+    let views = views_of(pages, slots, evidence, fences, table);
     let probabilities = |row: &[f32]| -> Vec<f64> {
         match &s.local {
             Some(LocalScores::One(forest)) => forest.probabilities(row),
@@ -200,12 +219,22 @@ pub(crate) fn run(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &F
         }
     };
     if let Some(folder) = &s.labels {
-        let labels = labelled(&table, fences, &views, &moves);
+        let labels = labelled(table, fences, &views, &moves);
         let body = serde_json::json!({"sha256": sha256, "ids": ids.iter().map(|id| format!("{id}@0")).collect::<Vec<_>>(), "labels": labels});
         if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join(format!("{sha256}.labels.json")), body.to_string())) {
             eprintln!("transition parser labels {sha256}: {error}");
         }
     }
+    moves
+}
+
+/// The document's structure as the transition parser reads it, its reading through `emit`: what
+/// `derive` gives consumers in place of the stage parser's where LEGALPDF_TRANSITION_EMIT is set.
+pub(crate) fn output(pages: &mut [Page], slots: &Slots, evidence: &Evidence, fences: &Fences, identity: &StructureIdentity) -> Result<StructureOutput> {
+    let (table, moves) = run(pages, slots, evidence, fences, &identity.source_sha256);
+    let views = views_of(pages, slots, evidence, fences, &table);
+    let structure_graph = emit::structure_graph(pages, slots, evidence, &table, &views, &moves, identity)?;
+    Ok(StructureOutput { paragraphs: Vec::new(), footnotes: Vec::new(), diagnostics: Vec::new(), structure_graph, heading_sources: HashMap::new() })
 }
 
 /// The best whole reading a beam of `width` keeps: every reading kept extended by each of the line's
