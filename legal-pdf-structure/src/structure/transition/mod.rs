@@ -237,7 +237,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
 pub(crate) fn output(pages: &mut [Page], slots: &Slots, evidence: &Evidence, fences: &Fences, identity: &StructureIdentity) -> Result<StructureOutput> {
     let (table, moves) = run(pages, slots, evidence, fences, &identity.source_sha256);
     let views = views_of(pages, slots, evidence, fences, &table);
-    let structure_graph = emit::structure_graph(pages, slots, evidence, &table, &views, &moves, identity)?;
+    let structure_graph = emit::structure_graph(pages, slots, evidence, fences, &table, &views, &moves, identity)?;
     Ok(StructureOutput { paragraphs: Vec::new(), footnotes: Vec::new(), diagnostics: Vec::new(), structure_graph, heading_sources: HashMap::new() })
 }
 
