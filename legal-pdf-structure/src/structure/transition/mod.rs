@@ -136,7 +136,9 @@ fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fen
         let slot = table.order[k];
         let at = slot.index();
         LineView {
-            ctx: fences.ctx[at],
+            // A context is a document and whether it is a translation's: a quotation in it is read as
+            // the parser reads it, not as the fences part it.
+            ctx: fences.document[at].saturating_mul(2) + u16::from(fences.translation[at]),
             document: fences.document[at],
             readings: &table.readings[k],
             label: evidence.label[at].map(|l| l.value),
@@ -190,7 +192,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
                     }
                     // rollout), else the local scores' best class, counting on nothing.
                     None => best_oracle.unwrap_or_else(|| {
-                        candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1).unwrap_or(0)
+                        candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume).unwrap_or(0)
                     }),
                 };
                     for (c, f) in features.iter().enumerate() {
