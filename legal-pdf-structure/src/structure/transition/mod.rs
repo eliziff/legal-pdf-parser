@@ -20,7 +20,7 @@
 //! - LEGALPDF_TRANSITION_WHOLE: the document read whole (`whole`): every line's move chosen at once by
 //!   its roles, numbers, notes and outline agreeing, in place of the walk; LEGALPDF_TRANSITION_HEADS, the
 //!   folder of its learned heads (LEGALPDF_TRANSITION_HEADS_FOLDS, a folder of k fitted out of fold,
-//!   them (`doc`): the document read by them in place of the walk;
+//!   what the decoding and the moves can hold;
 //! - LEGALPDF_TRANSITION_JOINT, `weight,penalty`: the reading the joint stylesheet solve makes (`joint`),
 //!   the template prior's term weighted `weight` and a move against its template's role costing
 //!   `penalty`; LEGALPDF_TRANSITION_PRIOR, the template prior's forest (none: the roles weighed on the
@@ -48,7 +48,6 @@ mod joint;
 mod whole;
 #[cfg(feature = "encoder")]
 mod encoder;
-#[cfg(feature = "encoder")]
 mod doc;
 
 use std::path::{Path, PathBuf};
@@ -356,6 +355,10 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
     let s = settings();
     let n = table.order.len();
     let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
+        let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
+        let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
+        return moves;
+    }
     // Detect-Order-Construct's reading, where its stages are given.
     #[cfg(feature = "encoder")]
     if let Some(reader) = &s.doc {
