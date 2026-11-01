@@ -572,6 +572,31 @@ pub fn assemble(regions: &[&str], texts: &[String], levels: &[usize], depths: &[
 /// unit's marker: its character range within the piece, when the engine's numbering grammar reads
 /// the token. A bare number ("12 persons") is no marker.
 fn leading_marker(text: &[char]) -> Option<(usize, usize)> {
+    strict_marker(text).or_else(|| loose_marker(text))
+}
+
+/// section glued to its subsection ("3(1)", "56.1(2)"), a bullet, an upper-case roman of two letters or
+/// more ("II", "IV"): the opening token, up to the whitespace after it.
+fn loose_marker(text: &[char]) -> Option<(usize, usize)> {
+    let n = text.len();
+    let start = text.iter().position(|c| !c.is_whitespace())?;
+    let end = start + text[start..].iter().take_while(|c| !c.is_whitespace()).count();
+    if end < n && !text[end].is_whitespace() {
+        return None;
+    }
+    let raw: String = text[start..end].iter().collect();
+    let token = raw.trim_end_matches(['.', ':']);
+    let bare = !token.is_empty() && token.len() <= 4 && token.chars().all(|c| c.is_ascii_digit());
+    let glued = {
+        let section: String = token.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        !section.is_empty() && token[section.len()..].starts_with('(') && token.ends_with(')') && token.len() <= 14
+    };
+    let bullet = token.chars().count() == 1 && "\u{2022}\u{00b7}\u{25aa}\u{2013}\u{2014}-*\u{25cf}\u{25cb}\u{25a0}\u{25a1}\u{25ba}".contains(token);
+    let roman = token.len() >= 2 && token.len() <= 6 && token.chars().all(|c| "IVXLC".contains(c));
+    (bare || glued || bullet || roman).then_some((start, end))
+}
+
+fn strict_marker(text: &[char]) -> Option<(usize, usize)> {
     let n = text.len();
     let mut i = 0;
     while i < n && text[i].is_whitespace() {
@@ -705,12 +730,20 @@ pub fn decode(candidate: &State, pieces: &[Piece], labels: &[Label], source_sha2
             let chars = &line.text[piece.start.min(line.text.len())..piece.end.min(line.text.len())];
             leading_marker(chars).map(|(a, b)| vec![SourceSpan { line_id: line.id.clone(), start: piece.start + a, end: piece.start + b }])
         };
+        // opening, else the frame's block marker where that stands at this very piece's opening (a
+        // block's marker is no marker of a unit opening inside the block).
+        let at_opening = |found: &Vec<SourceSpan>| {
+            let first = line.text[piece.start.min(line.text.len())..piece.end.min(line.text.len())].iter().position(|c| !c.is_whitespace()).map(|at| piece.start + at);
+            found.first().is_some_and(|s| s.line_id == line.id && Some(s.start) == first && s.end <= piece.end)
+        };
         let marker: Option<Vec<SourceSpan>> = if head[u] != k {
             None
         } else if region == "note" {
             note_labels.get(&k).cloned()
+        } else if label.marker {
+            read_marker().or_else(|| markers.get(&k).cloned().filter(at_opening))
         } else {
-            markers.get(&k).cloned().or_else(|| (label.marker && matches!(region, "text" | "provision" | "list_item")).then(read_marker).flatten())
+            None
         };
         let mut own_references: Vec<SourceSpan> = if label.reference {
             references.get(&k).into_iter().flatten().filter(|s| own(s)).cloned().collect()
