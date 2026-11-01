@@ -162,6 +162,7 @@ fn read_confusions(path: &Path) -> HashMap<char, Vec<(char, f32)>> {
 
 
 
+
 /// A line's local scores: each region-and-opening class's probability, and the classes best first.
 pub(crate) struct Local {
     probabilities: Vec<f64>,

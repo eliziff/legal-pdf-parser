@@ -127,7 +127,7 @@ fn note_number(line: &LineView, text: &str) -> Option<u32> {
 /// marks of its number in the region its link names.
 fn moves_of(lines: &Lines, regions: &[Vec<usize>], roles: &[u8], read: &[usize], units: &Units, views: &[LineView], texts: &[&str]) -> Vec<Move> {
     let n = lines.roles.len();
-    let mut moves = vec![Move { region: 0, opens: false, reading: None, note: None, level: 0, depth: 0, resume: false, resumes: None, starts: false, answers: [None; 4] }; n];
+    let mut moves = vec![Move { region: 0, opens: false, reading: None, note: None, level: 0, depth: 0, resume: false, resumes: None, rank: None, starts: false, answers: [None; 4] }; n];
     for (k, mv) in moves.iter_mut().enumerate() {
         mv.starts = lines.starts[k];
     }
@@ -197,6 +197,31 @@ fn resets(firsts: &[usize], starts: &[bool]) -> Vec<bool> {
 }
 
 
+
+/// The reading's order of the lines: each page's lines by their ranks (a line without one just after the line
+/// before it), as places in the document.
+fn read_in(moves: &mut [Move], ranks: &[i64], pages: &[usize]) {
+    let n = moves.len();
+    if ranks.iter().all(|&r| r < 0) {
+        return;
+    }
+    // A line without a rank takes the last rank before it on its page, read after that line.
+    let mut keyed: Vec<(usize, i64, usize)> = Vec::with_capacity(n);
+    let mut last = (usize::MAX, -1i64);
+    for k in 0..n {
+        if pages[k] != last.0 {
+            last = (pages[k], -1);
+        }
+        if ranks[k] >= 0 {
+            last.1 = ranks[k];
+        }
+        keyed.push((pages[k], last.1, k));
+    }
+    keyed.sort();
+    for (place, &(.., k)) in keyed.iter().enumerate() {
+        moves[k].rank = Some(place as u32);
+    }
+}
 
 // ------------------------------------------------------------------------------------------------- the model
 #[cfg(feature = "encoder")]

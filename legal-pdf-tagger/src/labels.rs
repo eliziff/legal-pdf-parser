@@ -40,6 +40,7 @@ pub struct Label {
     pub marker: bool,
     pub document: bool,
     pub reference: bool,
+    pub rank: Option<usize>,
 }
 
 pub fn anchor(state: &State, piece: &Piece) -> String {
