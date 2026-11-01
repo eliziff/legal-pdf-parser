@@ -46,7 +46,7 @@ const MOST: usize = 10;
 /// The parts' scores without heads (log-odds).
 const LINK: f32 = 3.0;
 const PAIR: f32 = 3.0;
-const ROUNDS: usize = 40;
+const ROUNDS: usize = 20;
 /// The body regions a body continuation goes on in (the state's region slots), 0 for none.
 const SLOTS: usize = 17;
 
@@ -414,12 +414,29 @@ pub(crate) fn solve(problem: &Problem, w: &[f64; WEIGHTS], cost: bool, toward: f
         out
     };
     let mut solution = Solution::default();
+    // The trees read again only where their prices or the starts moved since the last round.
+    let mut outline_seen: Option<(Vec<bool>, Vec<f64>, Vec<Option<i8>>)> = None;
+    let mut body_seen: Option<(Vec<bool>, Vec<f64>, Vec<Option<u8>>)> = None;
     for round in 0..ROUNDS {
         let path = roles(problem, w, &role_price, &note_price, &heading_price, &body_price, cost, toward);
         let (line_choice, links, starts, chain_of) = numbers_part(problem, w, &negated(&role_price), toward);
         let (pairs, notes) = notes_part(problem, w, &flip(&note_price), toward);
-        let levels = outline_part(problem, w, &starts, &flip(&heading_price), toward);
-        let depths = depth_part(problem, w, &starts, &flip(&body_price), toward);
+        let levels = match &outline_seen {
+            Some((s, p, found)) if *s == starts && *p == heading_price => found.clone(),
+            _ => {
+                let found = outline_part(problem, w, &starts, &flip(&heading_price), toward);
+                outline_seen = Some((starts.clone(), heading_price.clone(), found.clone()));
+                found
+            }
+        };
+        let depths = match &body_seen {
+            Some((s, p, found)) if *s == starts && *p == body_price => found.clone(),
+            _ => {
+                let found = depth_part(problem, w, &starts, &flip(&body_price), toward);
+                body_seen = Some((starts.clone(), body_price.clone(), found.clone()));
+                found
+            }
+        };
         let step = 1.0 / (1.0 + round as f64);
         let mut agree = true;
         for k in 0..n {
