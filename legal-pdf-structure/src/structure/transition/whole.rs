@@ -1,5 +1,5 @@
 //! The document read whole: one reading of every line chosen at once, nothing claimed by a first pass.
-//! Four parts read the document, each over all of it and solved exactly, and are made to agree on what
+//! Five parts read the document, each over all of it and solved exactly, and are made to agree on what
 //! they share by dual decomposition:
 //! - the lines' roles: every line's region and whether it opens a unit, by Viterbi over the whole
 //!   document, the state the region open in the body's stream and the one before it (a paragraph may
@@ -13,20 +13,23 @@
 //! - the notes: every reference mark is answered by at most one note label of its number, on its page
 //!   or the two after; a note may answer several marks;
 //! - the outline: which lines open headings and at what level, by dynamic programming over the lines
-//!   that may, on the open heading's level, a document's start opening none.
+//!   that may, on the open heading's level, a document's start opening none;
+//! - the body: which lines open body units and at what depth, by dynamic programming over the lines that
+//!   may, on the open depth, as the outline's levels are read.
 //!
 //! What they share: a line opens a unit of a region on its marker exactly where its number counts in
 //! that region's role; a line opens a note exactly where its label is a note's; a line opens a heading
-//! exactly where the outline holds one. The prices on those facts move until the parts agree (or the
-//! rounds run out: the roles' regions then stand, the numbers deciding the markers, the notes the notes'
-//! numbers, the outline the roles' headings' levels). Body depths follow the chains' nesting. The reading
-//! is the moves the emit turns into the consumer structure.
+//! exactly where the outline holds one; a line opens a body unit exactly where the body part gives it a
+//! depth. The prices on those facts move until the parts agree (or the rounds run out: the roles' regions
+//! then stand, the numbers deciding the markers, the notes the notes' numbers, the outline and the body the
+//! roles' headings' levels and body units' depths). The reading is the moves the emit turns into the
+//! consumer structure.
 //!
-//! heading's level given the open one's, a line's opening a constituent document; each over features the
+//! heading's level given the open one's, a body unit's depth given the open one's, a line's opening a
+//! constituent document; each over features the
 //! whole document's candidates give (how far a number's family runs before and after it, how many of it
 //! the document holds, what stands between two numbers or a mark and a label, a heading's template over
 //! the document), never over a reading. How much each part's scores weigh against the others' is learned
-//! scaled per weight by the steps before, averaged over every step).
 //!
 
 use super::*;
@@ -50,11 +53,13 @@ pub(crate) const LINK_WIDTH: usize = 48;
 pub(crate) const PAIR_WIDTH: usize = 22;
 pub(crate) const OUTLINE_WIDTH: usize = 52;
 pub(crate) const START_WIDTH: usize = 32;
+pub(crate) const DEPTH_WIDTH: usize = 53;
 
 /// The weights of the parts' scores against each other, in this order: the local scores' log-probability,
 /// a paragraph resumed past another unit, a numbered opening on its marker, a counted number's role, a
-/// link, a pair, a note opened, a heading's level, a start's log-odds, a start, a heading opened.
-pub(crate) const WEIGHTS: usize = 11;
+/// link, a pair, a note opened, a heading's level, a start's log-odds, a start, a heading opened, a body
+/// unit's depth.
+pub(crate) const WEIGHTS: usize = 12;
 const W_LOCAL: usize = 0;
 const W_RESUME: usize = 1;
 const W_MARKED: usize = 2;
@@ -66,7 +71,8 @@ const W_LEVEL: usize = 7;
 const W_START: usize = 8;
 const W_START_BIAS: usize = 9;
 const W_HEADING: usize = 10;
-pub(crate) const PRIOR_WEIGHTS: [f64; WEIGHTS] = [1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, -2.0, 0.0];
+const W_DEPTH: usize = 11;
+pub(crate) const PRIOR_WEIGHTS: [f64; WEIGHTS] = [1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, -2.0, 0.0, 1.0];
 
 /// The role a region's opening gives its number.
 fn role_of(region: u8) -> usize {
@@ -91,6 +97,7 @@ pub(crate) struct Heads {
     pair: Forest,
     outline: Forest,
     start: Forest,
+    depth: Forest,
 }
 
 impl Heads {
@@ -101,6 +108,7 @@ impl Heads {
             pair: Forest::read(&folder.join("pair.txt"), PAIR_WIDTH, 1)?,
             outline: Forest::read(&folder.join("outline.txt"), OUTLINE_WIDTH, LEVEL_CLASSES)?,
             start: Forest::read(&folder.join("start.txt"), START_WIDTH, 1)?,
+            depth: Forest::read(&folder.join("depth.txt"), DEPTH_WIDTH, LEVEL_CLASSES)?,
         })
     }
 }
@@ -121,6 +129,7 @@ struct Number {
 }
 
 
+
 /// A whole reading: each line's choice (class, on its marker), each line's counted number (reading,
 /// role), the links kept, the lines that open a constituent document, the pairs chosen, the labels that
 /// open notes, each line's heading level.
@@ -133,6 +142,7 @@ pub(crate) struct Solution {
     pairs: Vec<usize>,
     notes: Vec<bool>,
     levels: Vec<Option<i8>>,
+    depths: Vec<Option<u8>>,
     chain_of: Vec<Option<usize>>,
 }
 
@@ -156,7 +166,7 @@ fn step_state(region: u8, opens: bool, body: usize, before: usize, note: bool) -
 }
 
 /// The lines' roles under the prices: the best reading by Viterbi, each line's choice; with `cost`, a
-fn roles(problem: &Problem, w: &[f64; WEIGHTS], role_price: &[[f64; ROLES]], note_price: &[f64], heading_price: &[f64], cost: bool) -> Vec<(u16, bool)> {
+fn roles(problem: &Problem, w: &[f64; WEIGHTS], role_price: &[[f64; ROLES]], note_price: &[f64], heading_price: &[f64], body_price: &[f64], cost: bool, toward: f64) -> Vec<(u16, bool)> {
     let n = problem.choices.len();
     let state_of = |body: usize, before: usize, note: bool| (body * SLOTS + before) * 2 + usize::from(note);
     let states = SLOTS * SLOTS * 2;
@@ -179,7 +189,12 @@ fn roles(problem: &Problem, w: &[f64; WEIGHTS], role_price: &[[f64; ROLES]], not
             if opens && region == HEADING {
                 gain += w[W_HEADING] + heading_price[k];
             }
+            if opens && RANKED_BODY.contains(&region) {
+                gain += body_price[k];
+            }
                 gain += 1.0;
+            }
+                gain += if marked == marked_gold { toward } else { toward / 2.0 };
             }
             gain
         }).collect();
@@ -216,6 +231,52 @@ fn roles(problem: &Problem, w: &[f64; WEIGHTS], role_price: &[[f64; ROLES]], not
 
 
 
+
+
+/// A ladder read whole: over the lines `table` holds scores for (each step's log-odds given the open step,
+/// by open step), which take a step and which, by dynamic programming on the open step, a start opening
+/// none; a step's worth its line's price and its weighted log-odds (and, for the reachability check, a pull
+    let n = price.len();
+    let mut score = vec![f64::NEG_INFINITY; LEVEL_CLASSES];
+    score[0] = 0.0;
+    let mut back: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    for k in 0..n {
+        if starts[k] {
+            let best = score.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let from = (0..LEVEL_CLASSES).max_by(|&a, &b| score[a].total_cmp(&score[b])).unwrap_or(0);
+            score = vec![f64::NEG_INFINITY; LEVEL_CLASSES];
+            score[0] = best;
+            back.push((k, (0..LEVEL_CLASSES).map(|_| (from, usize::MAX)).collect()));
+        }
+        let Some(levels) = table.get(k).filter(|levels| !levels.is_empty()) else { continue };
+        let mut next = score.clone();
+        let mut from: Vec<(usize, usize)> = (0..LEVEL_CLASSES).map(|s| (s, 0)).collect();
+        for open in 0..LEVEL_CLASSES {
+            if score[open] == f64::NEG_INFINITY {
+                continue;
+            }
+            for level in 1..LEVEL_CLASSES {
+                let total = score[open] + price[k] + weight * f64::from(levels[open][level]) + pull(level);
+                if total > next[level] {
+                    next[level] = total;
+                    from[level] = (open, level);
+                }
+            }
+        }
+        back.push((k, from));
+        score = next;
+    }
+    let mut out = vec![None; n];
+    let mut s = (0..LEVEL_CLASSES).max_by(|&a, &b| score[a].total_cmp(&score[b])).unwrap_or(0);
+    for (k, from) in back.iter().rev() {
+        let (previous, level) = from[s];
+        if level != usize::MAX && level > 0 {
+            out[*k] = Some(level);
+        }
+        s = previous;
+    }
+    out
+}
 
 /// The best one-to-one pairing of `left` with `right` by `worth` (None: no edge): exactly by search over
 /// the right's choices where both sets are small, else each edge best first.
@@ -261,15 +322,17 @@ fn assignment(left: &[usize], right: &[usize], worth: impl Fn(usize, usize) -> O
     out
 }
 
-/// The document's whole reading under weights `w`: the four parts made to agree by dual decomposition;
-pub(crate) fn solve(problem: &Problem, w: &[f64; WEIGHTS], cost: bool) -> Solution {
+/// The document's whole reading under weights `w`: the five parts made to agree by dual decomposition;
+pub(crate) fn solve(problem: &Problem, w: &[f64; WEIGHTS], cost: bool, toward: f64) -> Solution {
     let n = problem.choices.len();
     let mut role_price = vec![[0f64; ROLES]; n];
     let mut note_price = vec![0.0; n];
     let mut heading_price = vec![0.0; n];
+    let mut body_price = vec![0.0; n];
     let negated = |prices: &[[f64; ROLES]]| prices.iter().map(|p| p.map(|x| -x)).collect::<Vec<_>>();
     let flip = |prices: &[f64]| prices.iter().map(|p| -p).collect::<Vec<_>>();
     let may_head: Vec<bool> = (0..n).map(|k| problem.levels.get(k).is_some_and(|l| !l.is_empty())).collect();
+    let may_body: Vec<bool> = (0..n).map(|k| problem.depths.get(k).is_some_and(|l| !l.is_empty())).collect();
     let is_label: Vec<bool> = {
         let mut out = vec![false; n];
         for &(line, _, _) in &problem.labels {
@@ -279,15 +342,17 @@ pub(crate) fn solve(problem: &Problem, w: &[f64; WEIGHTS], cost: bool) -> Soluti
     };
     let mut solution = Solution::default();
     for round in 0..ROUNDS {
-        let path = roles(problem, w, &role_price, &note_price, &heading_price, cost);
-        let (line_choice, links, starts, chain_of) = numbers_part(problem, w, &negated(&role_price));
-        let (pairs, notes) = notes_part(problem, w, &flip(&note_price));
-        let levels = outline_part(problem, w, &starts, &flip(&heading_price));
+        let path = roles(problem, w, &role_price, &note_price, &heading_price, &body_price, cost, toward);
+        let (line_choice, links, starts, chain_of) = numbers_part(problem, w, &negated(&role_price), toward);
+        let (pairs, notes) = notes_part(problem, w, &flip(&note_price), toward);
+        let levels = outline_part(problem, w, &starts, &flip(&heading_price), toward);
+        let depths = depth_part(problem, w, &starts, &flip(&body_price), toward);
         let step = 1.0 / (1.0 + round as f64);
         let mut agree = true;
         for k in 0..n {
             let (class, marked) = path[k];
-            let said = if marked { role_of((class / 2) as u8) } else { 0 };
+            let (region, opens) = ((class / 2) as u8, class % 2 == 1);
+            let said = if marked { role_of(region) } else { 0 };
             let counted = line_choice[k].map_or(0, |(_, role)| usize::from(role));
             if said != counted {
                 agree = false;
@@ -298,25 +363,33 @@ pub(crate) fn solve(problem: &Problem, w: &[f64; WEIGHTS], cost: bool) -> Soluti
                     role_price[k][said] -= step;
                 }
             }
-            let note = class == u16::from(NOTE) * 2 + 1;
-            if is_label[k] && note != notes[k] {
+            if is_label[k] && (opens && region == NOTE) != notes[k] {
                 agree = false;
                 note_price[k] += step * if notes[k] { 1.0 } else { -1.0 };
             }
-            let heading = class == u16::from(HEADING) * 2 + 1;
-            if may_head[k] && heading != levels[k].is_some() {
+            if may_head[k] && (opens && region == HEADING) != levels[k].is_some() {
                 agree = false;
                 heading_price[k] += step * if levels[k].is_some() { 1.0 } else { -1.0 };
             }
+            if may_body[k] && (opens && RANKED_BODY.contains(&region)) != depths[k].is_some() {
+                agree = false;
+                body_price[k] += step * if depths[k].is_some() { 1.0 } else { -1.0 };
+            }
         }
-        solution = Solution { path, line_choice, links, starts, pairs, notes, levels, chain_of };
+        solution = Solution { path, line_choice, links, starts, pairs, notes, levels, depths, chain_of };
         if agree {
             break;
         }
     }
-    // Where the parts still differ, the roles' regions stand: the outline levels the roles' headings.
-    let forced: Vec<f64> = (0..n).map(|k| if solution.path[k].0 == u16::from(HEADING) * 2 + 1 { 1e6 } else { -1e6 }).collect();
-    solution.levels = outline_part(problem, w, &solution.starts, &forced);
+    // Where the parts still differ, the roles' regions stand: the outline levels the roles' headings, the
+    // depths their body units.
+    let forced = |wanted: &dyn Fn(u8, bool) -> bool| -> Vec<f64> {
+        (0..n).map(|k| { let (c, _) = solution.path[k]; if wanted((c / 2) as u8, c % 2 == 1) { 1e6 } else { -1e6 } }).collect()
+    };
+    let heads = forced(&|region, opens| opens && region == HEADING);
+    let bodies = forced(&|region, opens| opens && RANKED_BODY.contains(&region));
+    solution.levels = outline_part(problem, w, &solution.starts, &heads, toward);
+    solution.depths = depth_part(problem, w, &solution.starts, &bodies, toward);
     solution
 }
 
@@ -362,6 +435,16 @@ pub(crate) fn totals(problem: &Problem, solution: &Solution) -> [f64; WEIGHTS] {
         if started {
             t[W_START] += f64::from(problem.starts[k].unwrap_or(0.0));
             t[W_START_BIAS] += 1.0;
+        }
+    }
+    let mut open = 0usize;
+    for k in 0..solution.depths.len() {
+        if solution.starts.get(k).copied().unwrap_or(false) {
+            open = 0;
+        }
+        if let (Some(depth), Some(depths)) = (solution.depths[k], problem.depths.get(k).filter(|d| !d.is_empty())) {
+            t[W_DEPTH] += f64::from(depths[open][usize::from(depth)]);
+            open = usize::from(depth);
         }
     }
     t
@@ -533,6 +616,35 @@ fn outline_features(k: usize, open: usize, table: &LineTable, views: &[LineView]
     f
 }
 
+/// A body opening's features given the open depth: the depth, its line's place and marker features, what
+/// the whole document's numbers say of its first number (`number_features`), how the local scores read it.
+fn depth_features(k: usize, open: usize, number: Option<&[f32; NUMBER_WIDTH]>, table: &LineTable, locals: &[Local]) -> [f32; DEPTH_WIDTH] {
+    let mut f = [0f32; DEPTH_WIDTH];
+    f[0] = open as f32;
+    let row = table.row(k);
+    f[1..21].copy_from_slice(&row[..20]);
+    f[21..41].copy_from_slice(&row[72..92]);
+    if let Some(x) = number {
+        f[41] = 1.0;
+        f[42] = x[1];
+        f[43] = x[2];
+        f[44] = x[10];
+        f[45] = x[14];
+        f[46] = x[15];
+        f[47] = x[16];
+        f[48] = x[18];
+    } else {
+        f[43] = 9.0;
+        f[48] = 9.0;
+    }
+    let p = &locals[k].probabilities;
+    for (at, class) in [3usize, 33, 5, 9].into_iter().enumerate() {
+        f[49 + at] = p[class] as f32;
+    }
+    f
+}
+
+
 
 
 
@@ -662,6 +774,25 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
             out
         }).collect()
     }).collect();
+    // Each line's depths given the open depth where it may open a body unit.
+    let first_number: HashMap<usize, usize> = numbers.iter().enumerate().rev().map(|(i, x)| (x.line, i)).collect();
+    let depths: Vec<Vec<[f32; LEVEL_CLASSES]>> = (0..n).map(|k| {
+        if !choices[k].iter().any(|&(c, _, _)| c % 2 == 1 && RANKED_BODY.contains(&((c / 2) as u8))) {
+            return Vec::new();
+        }
+        let number = first_number.get(&k).map(|&i| &own[i]);
+        (0..LEVEL_CLASSES).map(|open| {
+            let mut out = [0f32; LEVEL_CLASSES];
+            let scores = heads.map(|h| h.depth.probabilities(&depth_features(k, open, number, table, locals)));
+            for depth in 1..LEVEL_CLASSES {
+                out[depth] = match &scores {
+                    Some(p) => (p[depth].max(1e-9).ln() - even) as f32,
+                    None => -1.5 * depth.saturating_sub(open.max(1) + 1) as f32 - 0.5 * open.saturating_sub(depth) as f32,
+                };
+            }
+            out
+        }).collect()
+    }).collect();
     let mut problem = Problem {
         choices,
         numbers: numbers.iter().map(|x| (x.line as u32, x.reading as u8, families[x.family.as_str()], x.value)).collect(),
@@ -671,12 +802,15 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
         marks: views.iter().enumerate().flat_map(|(k, v)| v.references.iter().enumerate().map(move |(m, r)| (k as u32, m as u16, r.0, v.page))).collect(),
         pairs: pairs.iter().zip(&pair_rows).map(|(&(k, m, l), row)| (k as u32, m as u16, l as u32, heads.map_or(PAIR, |h| h.pair.scores(row)[0] as f32))).collect(),
         levels,
+        depths,
         starts: start_rows.iter().map(|found| found.as_ref().map(|(row, restart)| match heads {
             Some(h) => h.start.scores(row)[0] as f32,
             None => if row[0] > 0.0 { 2.5 } else { 0.0 } + if row[2] + row[3] >= 0.5 { 0.5 } else { 0.0 } + if *restart { 2.0 } else { 0.0 },
         })).collect(),
     };
         for &(k, _, level) in &outline {
+        }
+        for &(k, _, depth) in &body {
         }
         let first_reading: HashMap<usize, usize> = numbers.iter().rev().map(|x| (x.line, x.reading)).collect();
             Some(c) => {
@@ -693,6 +827,12 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
             chain_of: Vec::new(),
             path,
         };
+            roles: solution.line_choice.iter().map(|c| c.map_or(0, |(_, r)| r)).collect(),
+            levels: solution.levels.iter().map(|l| l.map_or(0, |l| l as u8)).collect(),
+            depths: solution.depths.iter().map(|d| d.unwrap_or(0)).collect(),
+            starts: solution.starts.clone(),
+            notes: solution.notes.clone(),
+        });
         let rows = serde_json::json!({
             "sha256": sha256, "numbers": own.iter().map(|r| r.to_vec()).collect::<Vec<_>>(), "number_gold": roles,
             "links": link_rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>(), "link_gold": link_gold,
@@ -700,6 +840,8 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
             "outline": outline.iter().map(|&(k, open, _)| outline_features(k, open, table, views).to_vec()).collect::<Vec<_>>(),
             "outline_gold": outline.iter().map(|&(_, _, level)| level).collect::<Vec<_>>(),
             "starts": start_rows.iter().flatten().map(|(row, _)| row.to_vec()).collect::<Vec<_>>(),
+            "depths": body.iter().map(|&(k, open, _)| depth_features(k, open, first_number.get(&k).map(|&i| &own[i]), table, locals).to_vec()).collect::<Vec<_>>(),
+            "depth_gold": body.iter().map(|&(_, _, depth)| depth).collect::<Vec<_>>(),
         });
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(folder)?;
@@ -709,36 +851,15 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
         if let Err(error) = write() {
         }
     }
-    let solution = solve(&problem, weights, false);
+    let solution = solve(&problem, weights, false, 0.0);
     moves_of(&solution, &numbers, views, locals)
 }
 
 /// The reading's moves: the roles' regions; the markers the numbers count; the notes' numbers; the
-/// outline's levels; the starts; depths by the chains' nesting (a chain starting over at one under
-/// another's counted unit sits a level under it, the document's other chains at the top, a unit on no
-/// number at the depth of the counted unit before it, a quotation's one under it); resumptions as the
-/// state replays them.
+/// outline's levels and depths; the starts; resumptions as the state replays them.
 fn moves_of(solution: &Solution, numbers: &[Number], views: &[LineView], locals: &[Local]) -> Vec<Move> {
     let n = views.len();
-    let _ = locals;
-    let number_at: HashMap<(usize, usize), usize> = numbers.iter().enumerate().map(|(i, x)| ((x.line, x.reading), i)).collect();
-    let mut chain_depth: HashMap<usize, u8> = HashMap::new();
-    let mut last_counted: Option<(usize, u8)> = None;
-    let mut depth_of_line = vec![0u8; n];
-    for k in 0..n {
-        if solution.starts[k] {
-            last_counted = None;
-        }
-        let Some((reading, _)) = solution.line_choice[k] else { continue };
-        let Some(&i) = number_at.get(&(k, usize::from(reading))) else { continue };
-        let Some(head) = solution.chain_of.get(i).copied().flatten() else { continue };
-        let depth = *chain_depth.entry(head).or_insert_with(|| match last_counted {
-            Some((other, depth)) if other != head && numbers[i].value == 1 => (depth + 1).min(9),
-            _ => 1,
-        });
-        depth_of_line[k] = depth;
-        last_counted = Some((head, depth));
-    }
+    let _ = (locals, numbers);
     let mut state = State::default();
     let mut moves = Vec::with_capacity(n);
     let mut depth_before = 1u8;
@@ -760,16 +881,8 @@ fn moves_of(solution: &Solution, numbers: &[Number], views: &[LineView], locals:
             chosen.level = solution.levels[k].unwrap_or(1).max(1);
         }
         if opens && RANKED_BODY.contains(&region) {
-            chosen.depth = if depth_of_line[k] > 0 && chosen.reading.is_some() {
-                depth_of_line[k]
-            } else if region == QUOTE {
-                (depth_before + 1).min(9)
-            } else {
-                depth_before
-            };
-            if chosen.reading.is_some() || region != QUOTE {
-                depth_before = chosen.depth;
-            }
+            chosen.depth = solution.depths[k].unwrap_or(depth_before).max(1);
+            depth_before = chosen.depth;
         }
         let key = (state.ctx(line, false), stream_of(region));
         if !opens && region != 0 && state.open_regions.get(&key) != Some(&region) && state.interrupted.get(&key) == Some(&region) {
