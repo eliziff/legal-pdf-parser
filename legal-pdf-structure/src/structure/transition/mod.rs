@@ -168,11 +168,11 @@ fn ranked_features(state: &State, line: &LineView, row: &[f32], local: &Local, c
 }
 
 /// The classes a line's candidates come from: every class the local scores hold at `FLOOR` or above,
-/// and those the state proposes.
-fn classes_of(state: &State, line: &LineView, local: &Local) -> Vec<usize> {
     let mut classes: Vec<usize> = local.ranked.iter().copied().filter(|&c| local.probabilities[c] >= FLOOR).collect();
-    for c in state.proposed(line) {
-        if !classes.contains(&c) {
+        regions.iter().map(|&r| r as usize * 2 + usize::from(g[1] == 1)).collect::<Vec<_>>()
+    });
+    for c in state.proposed(line).into_iter().chain(golden.into_iter().flatten()) {
+        if c < CLASSES && !classes.contains(&c) {
             classes.push(c);
         }
     }
@@ -206,9 +206,9 @@ fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fen
         let start_kind = proposed.get(slots.line(pages, slot).id.as_str()).copied().unwrap_or(0);
         LineView {
             translation: fences.translation[at],
-            // The source's own document opens on its first line: a later line among its page's first five,
-            // or one the reader names, may open another.
-            may_start: k > 0 && (page_place < 5 || start_kind != 0),
+            // The source's own document opens on its first line; any later line's opening may open another
+            // (a letter mid-page, the next message of an email chain).
+            may_start: k > 0,
             start_kind,
             page_place,
             readings: &table.readings[k],
@@ -309,7 +309,6 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
     let mut moves = Vec::with_capacity(views.len());
     for k in 0..views.len() {
         let (line, local) = (&views[k], &locals[k]);
-        let candidates = state.candidates(line, &classes_of(&state, line, local));
         let features: Vec<[f32; RANKED]> = candidates.iter().map(|m| ranked_features(&state, line, table.row(k), local, m)).collect();
         let choice = match &s.ranker {
             Some(ranker) => {
@@ -317,7 +316,8 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
                 (0..candidates.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]).then(b.cmp(&a))).unwrap_or(0)
             }
             None => best_oracle.unwrap_or_else(|| {
-                candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume).unwrap_or(0)
+                candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume && !m.starts
+                    && (m.depth == 0 || usize::from(m.depth) == state.stack_depth(line, m))).unwrap_or(0)
             }),
         };
         if record.is_some_and(|(sha256, share)| drawn(sha256, k, share)) {
@@ -397,7 +397,7 @@ fn beam(ranker: &Forest, width: usize, table: &LineTable, views: &[LineView], lo
         let (line, local) = (&views[k], &locals[k]);
         let mut extended: Vec<(usize, Move, f64)> = Vec::new();
         for (r, (state, score, _)) in readings.iter().enumerate() {
-            let candidates = state.candidates(line, &classes_of(state, line, local));
+            let candidates = state.candidates(line, &classes_of(state, line, local, None));
             let scores: Vec<f64> = candidates.iter().map(|m| move_score(ranker, &ranked_features(state, line, table.row(k), local, m))).collect();
             let top = scores.iter().copied().fold(f64::MIN, f64::max);
             let total: f64 = scores.iter().map(|x| (x - top).exp()).sum();
