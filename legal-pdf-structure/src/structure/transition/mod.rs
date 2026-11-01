@@ -142,15 +142,26 @@ fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fen
         entry.1 += 1;
         entry.2 += usize::from(local.probabilities[heading] > 0.5);
     }
+    // The openings the constituents reader names, and each line's place among its page's lines.
+    let proposed: HashMap<&str, u8> = fences.starts.iter().map(|start| (start.line_id.as_str(), start.kind_code())).collect();
+    let mut on_page: HashMap<usize, u32> = HashMap::new();
     (0..table.order.len()).map(|k| {
         let (sum, lines, likely) = looks[&table.looks[k]];
         let slot = table.order[k];
         let at = slot.index();
+        let page_place = {
+            let seen = on_page.entry(slots.page(slot)).or_default();
+            *seen += 1;
+            *seen - 1
+        };
+        let start_kind = proposed.get(slots.line(pages, slot).id.as_str()).copied().unwrap_or(0);
         LineView {
-            // A context is a document and whether it is a translation's: a quotation in it is read as
-            // the parser reads it, not as the fences part it.
-            ctx: fences.document[at].saturating_mul(2) + u16::from(fences.translation[at]),
-            document: fences.document[at],
+            translation: fences.translation[at],
+            // The source's own document opens on its first line: a later line near its page's top, set as
+            // a title, or one the reader names may open another.
+            may_start: k > 0 && (page_place < 3 || start_kind != 0 || evidence.title_shaped[at]),
+            start_kind,
+            page_place,
             readings: &table.readings[k],
             label: evidence.label[at].map(|l| l.value),
             line_number: slots.line(pages, slot).text.trim().parse::<u32>().ok().filter(|_| evidence.line_number[at]),
@@ -257,7 +268,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
         }
     };
     if let Some(folder) = &s.labels {
-        let labels = labelled(table, fences, &views, &moves);
+        let labels = labelled(&views, &moves);
         let body = serde_json::json!({"sha256": sha256, "ids": ids.iter().map(|id| format!("{id}@0")).collect::<Vec<_>>(), "labels": labels});
         if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(folder.join(format!("{sha256}.labels.json")), body.to_string())) {
             eprintln!("transition parser labels {sha256}: {error}");
