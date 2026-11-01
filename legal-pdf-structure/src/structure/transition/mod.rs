@@ -20,6 +20,7 @@
 //! - LEGALPDF_TRANSITION_GRAMMAR, the grammar tables counted over legal text (`grammar`);
 //! - LEGALPDF_TRANSITION_CONFUSIONS, how recognition misreads the characters of a line's opening marker,
 //!   read too as each misreading would have it;
+//!   read: the ranker's fit draws no more than a quarter of a round's lines);
 //! - LEGALPDF_TRANSITION_EMIT: the parse's output is the transition parser's structure (`emit`).
 
 use super::*;
@@ -288,7 +289,9 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
 }
 
 
-/// counting on nothing. With `record`, every candidate as the scorer is fitted on it.
+
+/// counting on nothing. With `record` (the document's sha256 and the share of its lines
+/// drawn), each drawn line's candidates as the scorer is fitted on them.
     let s = settings();
     let mut state = State::default();
     let mut moves = Vec::with_capacity(views.len());
@@ -305,7 +308,7 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
                 candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume).unwrap_or(0)
             }),
         };
-        if record {
+        if record.is_some_and(|(sha256, share)| drawn(sha256, k, share)) {
             for (c, f) in features.iter().enumerate() {
             }
         }
@@ -320,7 +323,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
     let n = table.order.len();
     let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
     // templates); each template then carries how it read.
-    let first = walk(table, &views_of(pages, slots, evidence, fences, table, locals, sheet), locals, None, false).0;
+    let first = walk(table, &views_of(pages, slots, evidence, fences, table, locals, sheet), locals, None, None).0;
     sheet.read_back(&first);
     let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
     let moves = match (&s.ranker, s.beam) {
