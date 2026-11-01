@@ -861,6 +861,7 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
             chain_of: Vec::new(),
             path,
         };
+            || (g[1] == 1 && g[0] >= 0 && RANKED_BODY.contains(&(g[0] as u8)) && g[7] < 0));
             roles: solution.line_choice.iter().map(|c| c.map_or(0, |(_, r)| r)).collect(),
             levels: solution.levels.iter().map(|l| l.map_or(0, |l| l as u8)).collect(),
             depths: solution.depths.iter().map(|d| d.unwrap_or(0)).collect(),
