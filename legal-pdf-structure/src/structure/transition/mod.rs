@@ -357,6 +357,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
     let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
         let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
         let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
+        let texts: Vec<&str> = table.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
         return moves;
     }
     // Detect-Order-Construct's reading, where its stages are given.
