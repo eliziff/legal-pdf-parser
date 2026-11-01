@@ -56,6 +56,7 @@ pub(crate) use legal_structure_model::text::{
     is_note_symbol, label_prefix, line_start_label_prefix, normalize_label, LabelPrefix, MAX_SYMBOL_LABEL_LEN,
 };
 pub use graph::PdfTextIndex;
+
 use graph::{map_note_pairs, native_graph_parts, PdfResolutionInput};
 use legal_pdf_core::model::{
     Diagnostic, Footnote, FootnoteCrossref, Line, Page, Paragraph,
