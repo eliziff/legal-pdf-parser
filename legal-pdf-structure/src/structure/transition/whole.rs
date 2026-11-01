@@ -114,7 +114,7 @@ pub(crate) struct Heads {
 }
 
 impl Heads {
-    pub(crate) fn read(folder: &Path) -> Result<Self, String> {
+    pub(crate) fn read(folder: &Path) -> std::result::Result<Self, String> {
         Ok(Self {
             number: Forest::read(&folder.join("number.txt"), NUMBER_WIDTH, ROLES)?,
             link: Forest::read(&folder.join("link.txt"), LINK_WIDTH, 1)?,
@@ -126,7 +126,7 @@ impl Heads {
     }
 }
 
-pub(crate) fn read_weights(path: &Path) -> Result<[f64; WEIGHTS], String> {
+pub(crate) fn read_weights(path: &Path) -> std::result::Result<[f64; WEIGHTS], String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let values: Vec<f64> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     values.try_into().map_err(|_| format!("{}: not {WEIGHTS} weights", path.display()))
@@ -897,7 +897,7 @@ fn start_features(k: usize, restart: bool, before: f32, table: &LineTable, views
         columns: views.iter().map(|v| v.translation).collect(),
         starts: start_rows.iter().map(|found| found.as_ref().map(|(row, restart)| match heads {
             Some(h) => h.start.scores(row)[0] as f32,
-            None => if row[0] > 0.0 { 2.5 } else { 0.0 } + if row[2] + row[3] >= 0.5 { 0.5 } else { 0.0 } + if *restart { 2.0 } else { 0.0 },
+            None => (if row[0] > 0.0 { 2.5 } else { 0.0 }) + (if row[2] + row[3] >= 0.5 { 0.5 } else { 0.0 }) + (if *restart { 2.0 } else { 0.0 }),
         })).collect(),
     };
         for &(k, _, level) in &outline {
