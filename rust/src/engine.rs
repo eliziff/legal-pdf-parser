@@ -338,7 +338,7 @@ impl Default for ParseOptions {
             ppdoc: None,
             #[cfg(feature = "tagger")]
             tagger: None,
-            reader: Reader::Stages,
+            reader: Reader::default(),
         }
     }
 }
@@ -426,7 +426,7 @@ fn cache_key(
         "ocr_pages": ocr_pages,
         "profile": semantic_profile,
     });
-    // The default reader's keys stay as they were.
+    // Tier 0's keys stay as they were: a cached reading names the reader that read it.
     if reader != Reader::Stages {
         value["reader"] = json!(reader);
     }
@@ -611,7 +611,7 @@ fn build_document(
     let provider_name = ocr_provider.map(|provider| provider.0.to_owned());
     let provider_identity = ocr_provider.map(|provider| provider.1.to_owned());
     let document_id = format!("doc-{}", &source_hash[..20]);
-    let mut derived = derive_extracted(&mut extracted, &document_id, source_hash, None, None, Reader::Stages)?;
+    let mut derived = derive_extracted(&mut extracted, &document_id, source_hash, None, None, Reader::default())?;
     // A parse completes its structure in its projection; this document stops before it.
     derived.structure_graph.refresh_revision()?;
     let mut metadata = Map::new();
