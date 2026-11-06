@@ -368,7 +368,7 @@ pub(crate) fn output(
     diagnostics.append(&mut decision.diagnostics);
     if let Some(folder) = trace {
     }
-    let decided = Decided::of(pages, slots, &fences, &decision);
+    let decided = Decided::of(pages, slots, &fences);
     let heading_sources = write_lines(pages, slots, evidence, &fences, &notes, &decision);
     // The pairer reads each page's lines in reading order.
     in_reading_order(pages, slots, &fences);

@@ -5,7 +5,7 @@ use legal_pdf_extraction_processor::{extract_pdf, recognize_pdf, ExtractedPdf};
 #[cfg(feature = "ocr")]
 use legal_pdf_ocr::{OcrOptions, OcrProvider, PreparedOcrProvider};
 use legal_pdf_structure::{
-    status, validate_document, validate_pdf_components, Reader, StructureIdentity, StructureOutput,
+    status, validate_document, validate_pdf_components, StructureIdentity, StructureOutput,
 };
 use legal_pdf_support::{profile, PdfDocument};
 #[cfg(feature = "ppdoc")]
@@ -315,8 +315,6 @@ pub(crate) struct ParseOptions {
     /// The structure tagger the request names; none where the parse is tier 0 alone (or
     #[cfg(feature = "tagger")]
     pub tagger: Option<crate::tagger::TaggerOptions>,
-    /// What builds the structure (`Reader`): the request's, the stages by default.
-    pub reader: Reader,
 }
 
 impl Default for ParseOptions {
@@ -338,7 +336,6 @@ impl Default for ParseOptions {
             ppdoc: None,
             #[cfg(feature = "tagger")]
             tagger: None,
-            reader: Reader::default(),
         }
     }
 }
@@ -406,7 +403,6 @@ fn cache_key(
     ocr_pages: Option<&[usize]>,
     semantic_profile: Option<DetectionProfile>,
     tagger_identity: Option<&str>,
-    reader: Reader,
 ) -> Result<String> {
     let mut value = json!({
         "source_sha256": source_hash,
@@ -426,10 +422,8 @@ fn cache_key(
         "ocr_pages": ocr_pages,
         "profile": semantic_profile,
     });
-    // Tier 0's keys stay as they were: a cached reading names the reader that read it.
-    if reader != Reader::Stages {
-        value["reader"] = json!(reader);
-    }
+    // (A reading of the machine's, by the key those cached have.)
+    value["reader"] = json!("machine");
     serialization_sha256(&value)
 }
 
@@ -439,7 +433,6 @@ fn derive_extracted(
     source_hash: &str,
     cache_root: Option<&Path>,
     semantic_profile: Option<DetectionProfile>,
-    reader: Reader,
 ) -> Result<StructureOutput> {
     // Reader state depends on source pages, navigation hints and the engine's layout services.
     let reader_cache = cache_root.and_then(|root| {
@@ -469,7 +462,6 @@ fn derive_extracted(
             source_sha256: source_hash.to_owned(),
             profile: semantic_profile,
             page_labels: extracted.metadata.embedded_page_labels.clone(),
-            reader,
         },
         reader_cache.as_deref(),
     )?;
@@ -531,13 +523,12 @@ fn derive_document(
     semantic_profile: Option<DetectionProfile>,
     #[cfg_attr(not(feature = "tagger"), allow(unused_variables))] tagger: TaggerChoice<'_>,
     pages: Option<&mut Vec<legal_pdf_core::model::Page>>,
-    reader: Reader,
 ) -> Result<PdfDocument> {
     let document_id = format!("doc-{}", &source_hash[..20]);
     let passage_pages = PdfDocument::passage_evidence(&extracted.pages);
     #[allow(unused_mut)]
     let mut derived = profile::measure("derive_document", || {
-        derive_extracted(&mut extracted, &document_id, source_hash, cache_root, semantic_profile, reader)
+        derive_extracted(&mut extracted, &document_id, source_hash, cache_root, semantic_profile)
     })?;
     // The structure tagger, where a model is configured, re-labels the graph's paragraph-level
     // nodes: regions, starts, markers and heading levels from the model, parents by the
@@ -598,7 +589,6 @@ fn derive_document(
 
 
 
-
 fn build_document(
     source_name: String,
     source_hash: &str,
@@ -611,7 +601,7 @@ fn build_document(
     let provider_name = ocr_provider.map(|provider| provider.0.to_owned());
     let provider_identity = ocr_provider.map(|provider| provider.1.to_owned());
     let document_id = format!("doc-{}", &source_hash[..20]);
-    let mut derived = derive_extracted(&mut extracted, &document_id, source_hash, None, None, Reader::default())?;
+    let mut derived = derive_extracted(&mut extracted, &document_id, source_hash, None, None)?;
     // A parse completes its structure in its projection; this document stops before it.
     derived.structure_graph.refresh_revision()?;
     let mut metadata = Map::new();
@@ -847,7 +837,6 @@ pub(crate) fn parse_pdf(
         options.ocr_pages.as_deref(),
         options.profile,
         tagger_identity.as_deref(),
-        options.reader,
     )?;
     if let Some(root) = &cache_root {
         if let Some(cached) = cached_document(root, &key, &source_hash) {
@@ -870,7 +859,7 @@ pub(crate) fn parse_pdf(
     let tagger = options.tagger.as_ref();
     #[cfg(not(feature = "tagger"))]
     let tagger = None;
-    let parsed = derive_document(extracted, &source_hash, &key, cache_root.as_deref(), options.profile, tagger, None, options.reader)?;
+    let parsed = derive_document(extracted, &source_hash, &key, cache_root.as_deref(), options.profile, tagger, None)?;
     validate_output_size(&parsed, options)?;
     if let Some(root) = &cache_root {
         let cache_path = parse_cache_root(root)
