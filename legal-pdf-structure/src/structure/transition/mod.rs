@@ -59,7 +59,7 @@ const FLOOR: f64 = 1e-4;
 /// The region-and-opening classes.
 const CLASSES: usize = 34;
 /// The origin the transition parser's nodes name.
-pub(crate) const ORIGIN: &str = "legal-pdf-transition.v1";
+pub(crate) const ORIGIN: &str = super::TRANSITION_ORIGIN;
 /// A ranked candidate's features: its class's local log-probability and rank, its `CANDIDATE`
 /// features, and the line's place, type and marker (`lines::LINE_FEATURES`'s first twenty and its marker's).
 pub(crate) const RANKED: usize = 2 + CANDIDATES + 40 + 1;
@@ -79,6 +79,7 @@ enum LocalScores {
 struct Settings {
     local: Option<LocalScores>,
     ranker: Option<Forest>,
+    /// Each document's pieces in the order of its rows: what a row's pointer counts.
     labels: Option<PathBuf>,
     beam: usize,
     joint: Option<(f64, f64)>,
@@ -159,6 +160,7 @@ fn read_confusions(path: &Path) -> HashMap<char, Vec<(char, f32)>> {
         Some((read.chars().next()?, meant))
     }).collect()
 }
+
 
 
 
@@ -259,6 +261,8 @@ fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fen
             contents_title: sheet.contents_titles[k].clone(),
             page: slots.page(slot) as u32,
             left: table.row(k)[LINE_FEATURES.iter().position(|n| *n == "x0").unwrap_or(0)],
+            margin: table.margins.get(&k).and_then(|&margin| Some((margin as u32, table.readings[margin].first()?))),
+            count: fences.count[at],
         }
     }).collect()
 }
@@ -356,6 +360,12 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
     let s = settings();
     let n = table.order.len();
     let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
+    let place: HashMap<&str, i64> = ids.iter().enumerate().map(|(k, id)| (id.as_str(), k as i64)).collect();
+        if row[6] >= 0 {
+            row[6] = pieces.and_then(|pieces| pieces.get(row[6] as usize)).and_then(|piece| place.get(piece.split('@').next().unwrap_or(piece))).copied().unwrap_or(-1);
+        }
+        row
+    }).collect();
         let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
         let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
         let texts: Vec<&str> = table.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
@@ -404,6 +414,8 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
                         "template_rows": joint::template_rows(sheet, table), "held": joint::held_templates(sheet),
                         "openers": (0..n).map(|k| opener(table, k)).collect::<Vec<_>>(),
                         "anchors": &sheet.anchor,
+                        "t0": &table.t0,
+                        "note_numbers": (0..n).map(|k| doc::note_number(&views[k], &slots.line(pages, table.order[k]).text).map_or(-1, i64::from)).collect::<Vec<_>>(),
                         "regions": REGIONS, "line_features": LINE_FEATURES, "candidate_features": CANDIDATE,
                         "chosen": moves.iter().map(Move::class).collect::<Vec<_>>(),
                     });
