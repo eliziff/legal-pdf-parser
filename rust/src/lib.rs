@@ -19,6 +19,8 @@ pub use contract::{
 #[cfg(feature = "pdf")]
 pub use engine::RecognitionProgress;
 #[cfg(feature = "pdf")]
+pub use legal_pdf_structure::Reader;
+#[cfg(feature = "pdf")]
 #[doc(hidden)]
 #[cfg(feature = "ocr")]
 #[doc(hidden)]

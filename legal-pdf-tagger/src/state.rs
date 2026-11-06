@@ -155,17 +155,8 @@ pub struct Unit {
 }
 
 /// numbered body unit is by the document's type (a provision in a contract or legislation, a quote
-///
-/// or shallower are headings (a PDF export's outline of a contract).
 pub fn regions(prediction: &Prediction) -> Vec<&str> {
-    static AS_HEADINGS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    prediction.units.iter().map(|unit| {
-        let region = prediction.typed[unit.lines[0]].region.as_str();
-        match as_headings {
-            Some(deepest) if region == "provision" && unit.depth.is_some_and(|depth| depth <= deepest) => "heading",
-            _ => region,
-        }
-    }).collect()
+    prediction.units.iter().map(|unit| prediction.typed[unit.lines[0]].region.as_str()).collect()
 }
 
 #[derive(Deserialize)]

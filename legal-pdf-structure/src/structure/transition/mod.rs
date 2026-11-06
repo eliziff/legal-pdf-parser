@@ -9,7 +9,12 @@
 //! impossible and the state does not propose (`State::proposed`): no learned cut decides what may be
 //! weighed. Tier 1 and tier 2 give the same moves other local scores; the parser stays the same.
 //!
-//! It runs beside the stage parser while it is fitted and measured; its environment:
+//! Tier 0 is its reader with nothing fitted (`tier0`): the rules' readings its candidates, its scorer compiled in, chosen by
+//! `Reader::Machine` in the request and reading none of the names below.
+//!
+//! It runs beside the stage parser while it is fitted and measured. What it reads is one value, `Settings`, handed
+//! down from its entry points; `Settings::from_environment` fills that value for the harnesses, and nothing else here
+//! reads the environment's LEGALPDF_TRANSITION_ names:
 //! - LEGALPDF_TRANSITION_LOCAL, a local forest (multiclass over `Move::class`; the product's, fitted
 //!   LEGALPDF_TRANSITION_LOCAL_SCORES, a folder of each document's local probabilities from another
 //!   tier's model (`<sha>.local.f32`, a line's `CLASSES` in reading order), or LEGALPDF_TRANSITION_ENCODER,
@@ -20,7 +25,8 @@
 //! - LEGALPDF_TRANSITION_WHOLE: the document read whole (`whole`): every line's move chosen at once by
 //!   its roles, numbers, notes and outline agreeing, in place of the walk; LEGALPDF_TRANSITION_HEADS, the
 //!   folder of its learned heads (LEGALPDF_TRANSITION_HEADS_FOLDS, a folder of k fitted out of fold,
-//!   what the decoding and the moves can hold;
+//!   what the decoding and the moves can hold; LEGALPDF_TRANSITION_DOC_ORDER=on, the reading's order read off the
+//!   successor head; LEGALPDF_TRANSITION_DOC_TIMES, each document's stages' times;
 //! - LEGALPDF_TRANSITION_JOINT, `weight,penalty`: the reading the joint stylesheet solve makes (`joint`),
 //!   the template prior's term weighted `weight` and a move against its template's role costing
 //!   `penalty`; LEGALPDF_TRANSITION_PRIOR, the template prior's forest (none: the roles weighed on the
@@ -49,6 +55,7 @@ mod whole;
 #[cfg(feature = "encoder")]
 mod encoder;
 mod doc;
+pub(crate) mod tier0;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -66,6 +73,7 @@ pub(crate) const RANKED: usize = 2 + CANDIDATES + 40 + 1;
 /// The heading levels a local model's level distribution covers (0 unused).
 pub(crate) const LEVEL_CLASSES: usize = 10;
 
+
 enum LocalScores {
     One(Forest),
     /// Out of fold: a document read by the forest fitted on every fold but its own (`fold_of`).
@@ -76,10 +84,9 @@ enum LocalScores {
     Encoder(encoder::Encoder),
 }
 
-struct Settings {
+pub(crate) struct Settings {
     local: Option<LocalScores>,
     ranker: Option<Forest>,
-    /// Each document's pieces in the order of its rows: what a row's pointer counts.
     labels: Option<PathBuf>,
     beam: usize,
     joint: Option<(f64, f64)>,
@@ -96,9 +103,15 @@ struct Settings {
     pub(crate) confusions: HashMap<char, Vec<(char, f32)>>,
 }
 
+/// The harnesses' settings, read once: the entry points' only source of them.
 fn settings() -> &'static Settings {
     static SETTINGS: OnceLock<Settings> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
+    SETTINGS.get_or_init(Settings::from_environment)
+}
+
+impl Settings {
+    /// The settings the LEGALPDF_TRANSITION_ names in the environment give.
+    fn from_environment() -> Self {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let forest = |path: PathBuf, width: usize, classes: usize| Forest::read(&path, width, classes).map_err(|e| eprintln!("transition parser: {e}")).ok();
         let local = match (var("LEGALPDF_TRANSITION_LOCAL"), var("LEGALPDF_TRANSITION_LOCAL_FOLDS")) {
@@ -129,12 +142,16 @@ fn settings() -> &'static Settings {
             whole_weights: var("LEGALPDF_TRANSITION_WHOLE_WEIGHTS").and_then(|path| whole::read_weights(&path).map_err(|e| eprintln!("transition parser: {e}")).ok()).unwrap_or(whole::PRIOR_WEIGHTS),
             prior: var("LEGALPDF_TRANSITION_PRIOR").and_then(|path| forest(path, joint::PRIOR, joint::ROLES)),
             #[cfg(feature = "encoder")]
-            doc: var("LEGALPDF_TRANSITION_DOC").and_then(|dir| doc::Reader::load(&dir).map_err(|e| eprintln!("transition parser: {e}")).ok()),
+            doc: var("LEGALPDF_TRANSITION_DOC").and_then(|dir| {
+                let reorder = std::env::var("LEGALPDF_TRANSITION_DOC_ORDER").is_ok_and(|v| v == "on");
+                let times = std::env::var_os("LEGALPDF_TRANSITION_DOC_TIMES").is_some();
+                doc::Reader::load(&dir, reorder, times).map_err(|e| eprintln!("transition parser: {e}")).ok()
+            }),
             emit: std::env::var_os("LEGALPDF_TRANSITION_EMIT").is_some(),
             grammar: var("LEGALPDF_TRANSITION_GRAMMAR").and_then(|path| grammar::Grammar::read(&path).map_err(|e| eprintln!("transition parser: {e}")).ok()),
             confusions: var("LEGALPDF_TRANSITION_CONFUSIONS").map(|path| read_confusions(&path)).unwrap_or_default(),
         }
-    })
+    }
 }
 
 
@@ -160,8 +177,6 @@ fn read_confusions(path: &Path) -> HashMap<char, Vec<(char, f32)>> {
         Some((read.chars().next()?, meant))
     }).collect()
 }
-
-
 
 
 
@@ -204,8 +219,8 @@ fn ranked_features(state: &State, line: &LineView, row: &[f32], local: &Local, c
 }
 
 /// Each line as the state reads it, in reading order.
-fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, table: &'a LineTable, locals: &[Local], sheet: &Stylesheet) -> Vec<LineView<'a>> {
-    let grammar = settings().grammar.as_ref();
+fn views_of<'a>(s: &'a Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, table: &'a LineTable, locals: &[Local], sheet: &Stylesheet) -> Vec<LineView<'a>> {
+    let grammar = s.grammar.as_ref();
     // Each look's lines as the local scores read them, before any move.
     let heading = usize::from(HEADING) * 2 + 1;
     let mut looks: HashMap<u32, (f64, usize, usize)> = HashMap::new();
@@ -271,17 +286,17 @@ fn views_of<'a>(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fen
 /// they make in reading order (greedily, or by a beam of whole readings where LEGALPDF_TRANSITION_BEAM
 /// says how wide), read twice: a first greedy reading, whose reading of each template the second reads;
 pub(crate) fn run(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, runs: &Runs, outline: &[PdfOutlineEntry], sha256: &str) -> (LineTable, Vec<Local>, Stylesheet, Vec<Move>) {
-    let table = LineTable::read(pages, slots, evidence, fences, &runs.before);
-    let locals = locals_of(pages, slots, &table, sha256);
+    let s = settings();
+    let table = LineTable::read(pages, slots, evidence, fences, &runs.before, &s.confusions);
+    let locals = locals_of(s, pages, slots, &table, sha256);
     let mut sheet = Stylesheet::read(pages, slots, evidence, fences, outline, &table, &locals);
-    let moves = parse(pages, slots, evidence, fences, sha256, &table, &locals, &mut sheet);
+    let moves = parse(s, pages, slots, evidence, fences, sha256, &table, &locals, &mut sheet);
     (table, locals, sheet, moves)
 }
 
 /// Each line's local scores, read once.
 #[cfg_attr(not(feature = "encoder"), allow(unused_variables))]
-fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> Vec<Local> {
-    let s = settings();
+fn locals_of(s: &Settings, pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> Vec<Local> {
     let n = table.order.len();
     // Another tier's probabilities, where they cover the document's lines.
     let read = |path: PathBuf, width: usize| -> Option<Vec<f32>> {
@@ -330,7 +345,6 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
 
 /// counting on nothing. With `record` (the document's sha256 and the share of its lines
 /// drawn), each drawn line's candidates as the scorer is fitted on them.
-    let s = settings();
     let mut state = State::default();
     let mut moves = Vec::with_capacity(views.len());
     for k in 0..views.len() {
@@ -355,10 +369,11 @@ fn locals_of(pages: &[Page], slots: &Slots, table: &LineTable, sha256: &str) -> 
     }
 }
 
+
 #[allow(clippy::too_many_arguments)]
-fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sha256: &str, table: &LineTable, locals: &[Local], sheet: &mut Stylesheet) -> Vec<Move> {
-    let s = settings();
+fn parse(s: &Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sha256: &str, table: &LineTable, locals: &[Local], sheet: &mut Stylesheet) -> Vec<Move> {
     let n = table.order.len();
+    let ranks_of = || -> Vec<i64> { ids_ranks(s, sha256, &table.order, pages, slots) };
     let ids: Vec<String> = table.order.iter().map(|&slot| slots.line(pages, slot).id.clone()).collect();
     let place: HashMap<&str, i64> = ids.iter().enumerate().map(|(k, id)| (id.as_str(), k as i64)).collect();
         if row[6] >= 0 {
@@ -366,17 +381,14 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
         }
         row
     }).collect();
-        let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
-        let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
-        let texts: Vec<&str> = table.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
+    let views = views_of(s, pages, slots, evidence, fences, table, locals, sheet);
+    let texts: Vec<&str> = table.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
+    let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
         return moves;
     }
     // Detect-Order-Construct's reading, where its stages are given.
     #[cfg(feature = "encoder")]
     if let Some(reader) = &s.doc {
-        let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
-        let texts: Vec<&str> = table.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
-        let line_pages: Vec<usize> = table.order.iter().map(|&slot| slots.page(slot)).collect();
         match reader.read(table, &views, &texts, &line_pages, &doc::Style::of(sheet, table)) {
             Ok(moves) => {
                 return moves;
@@ -386,14 +398,13 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
     }
     // The document read whole: every line's move chosen at once from the evidence alone, no first reading.
     if s.whole {
-        let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
         let heads = if s.heads_folds.is_empty() { s.heads.as_ref() } else { Some(&s.heads_folds[fold_of(sha256, s.heads_folds.len())]) };
         return moves;
     }
     // templates); each template then carries how it read.
-    let first = walk(table, &views_of(pages, slots, evidence, fences, table, locals, sheet), locals, None, None).0;
+    let first = walk(s, table, &views, locals, None, None).0;
     sheet.read_back(&first);
-    let views = views_of(pages, slots, evidence, fences, table, locals, sheet);
+    let views = views_of(s, pages, slots, evidence, fences, table, locals, sheet);
     let moves = match (&s.ranker, s.beam) {
             let (weight, penalty) = s.joint.unwrap_or_default();
             joint::solve(ranker, s.prior.as_ref(), weight, penalty, table, &views, locals, sheet)
@@ -410,6 +421,7 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
                         "looks": &table.looks,
                         "pages": table.order.iter().map(|&slot| slots.page(slot)).collect::<Vec<_>>(),
                         "references": &table.references,
+                        "ranks": ranks_of(),
                         "templates": &sheet.template,
                         "template_rows": joint::template_rows(sheet, table), "held": joint::held_templates(sheet),
                         "openers": (0..n).map(|k| opener(table, k)).collect::<Vec<_>>(),
@@ -435,8 +447,8 @@ fn parse(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, sh
 /// `derive` gives consumers in place of the stage parser's where LEGALPDF_TRANSITION_EMIT is set.
 pub(crate) fn output(pages: &mut [Page], slots: &Slots, evidence: &Evidence, fences: &Fences, runs: &Runs, outline: &[PdfOutlineEntry], identity: &StructureIdentity) -> Result<StructureOutput> {
     let (table, locals, sheet, moves) = run(pages, slots, evidence, fences, runs, outline, &identity.source_sha256);
-    let views = views_of(pages, slots, evidence, fences, &table, &locals, &sheet);
-    let (structure_graph, paragraphs, footnotes) = emit::structure_graph(pages, slots, evidence, fences, &table, &views, &moves, identity)?;
+    let views = views_of(settings(), pages, slots, evidence, fences, &table, &locals, &sheet);
+    let (structure_graph, paragraphs, footnotes) = emit::structure_graph(pages, slots, evidence, fences, &table, &views, &moves, identity, None)?;
     Ok(StructureOutput { paragraphs, footnotes, diagnostics: Vec::new(), structure_graph, heading_sources: HashMap::new() })
 }
 
