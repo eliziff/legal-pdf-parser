@@ -286,10 +286,10 @@ fn locals_of(s: &Settings, pages: &[Page], slots: &Slots, table: &LineTable, sha
 
 /// counting on nothing. With `record` (the document's sha256 and the share of its lines
 /// drawn), each drawn line's candidates as the scorer is fitted on them.
-    let mut state = State::default();
+    let mut reading = Reading::default();
     let mut moves = Vec::with_capacity(views.len());
     for k in 0..views.len() {
-        let (line, local) = (&views[k], &locals[k]);
+        let (line, local, state) = (&views[k], &locals[k], &reading.state);
         let features: Vec<[f32; RANKED]> = candidates.iter().map(|m| ranked_features(&state, line, table.row(k), local, m)).collect();
         let choice = best_oracle.unwrap_or_else(|| candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1
             && !m.resume && !m.starts && (m.depth == 0 || usize::from(m.depth) == state.stack_depth(line, m))).unwrap_or(0));
@@ -297,8 +297,53 @@ fn locals_of(s: &Settings, pages: &[Page], slots: &Slots, table: &LineTable, sha
             for (c, f) in features.iter().enumerate() {
             }
         }
-        state.apply(line, &candidates[choice]);
+        reading.step(k, line, &candidates[choice]);
         moves.push(candidates[choice]);
+    }
+}
+
+/// it takes up another unit), document start, paired reference (a line a note answered), a heading's level step, a
+/// marker, the first line of the unit it takes up, a body unit's depth step.
+#[derive(Default)]
+struct Reading {
+    state: State,
+    streams: Streams,
+    labels: Vec<[i64; 8]>,
+    /// The lines whose marks the notes answered: a mark may stand after its note, so its line is labelled at the end.
+    paired: Vec<usize>,
+}
+
+impl Reading {
+    /// The reading over `moves` made elsewhere (DOC's).
+    fn over(views: &[LineView], moves: &[Move]) -> Self {
+        let mut reading = Self::default();
+        for (k, (line, chosen)) in views.iter().zip(moves).enumerate() {
+            reading.step(k, line, chosen);
+        }
+        reading
+    }
+
+    /// The reading after line `k` makes `chosen`.
+    fn step(&mut self, k: usize, line: &LineView, chosen: &Move) {
+        let key = (self.state.ctx(line, chosen.starts), stream_of(chosen.region));
+        let stands = self.streams.stands(key, chosen);
+        if chosen.region != 0 { self.streams.step(key, chosen.region, stands, k); }
+        let made = self.state.apply(line, chosen);
+        self.paired.extend(made.paired.into_iter().chain(made.also.into_iter().flatten()).map(|(line, ..)| line as usize));
+        let (start, pointer) = match stands {
+            Stands::Resumes(first) => (2, first as i64),
+            _ => (i64::from(chosen.opens), -1),
+        };
+        let marked = chosen.opens && chosen.reading.is_some();
+        self.labels.push([i64::from(chosen.region), start, i64::from(chosen.starts), 0, made.level_step, i64::from(marked), pointer, made.depth_step]);
+    }
+
+    /// Each line's label, its marks' answers set.
+    fn labels(mut self) -> Vec<[i64; 8]> {
+        for line in self.paired {
+            self.labels[line][3] = 1;
+        }
+        self.labels
     }
 }
 
@@ -324,6 +369,8 @@ fn parse(s: &Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fence
         reader.read(table, &views, &texts, &line_pages, &doc::Style::of(sheet, table)).map_err(|error| eprintln!("transition parser DOC {sha256}: {error}")).ok()
     }));
     if let Some(moves) = read {
+        if s.labels.is_some() {
+        }
         return moves;
     }
     // templates); each template then carries how it read.
@@ -347,7 +394,6 @@ fn parse(s: &Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fence
     }
     moves
 }
-
 
 
 /// Which of `folds` folds a source falls in: the CRC-32 of its sha256 (zlib's), modulo `folds`.
