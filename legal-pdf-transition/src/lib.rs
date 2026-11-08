@@ -19,18 +19,8 @@
 //!   LEGALPDF_TRANSITION_LOCAL_SCORES, a folder of each document's local probabilities from another
 //!   tier's model (`<sha>.local.f32`, a line's `CLASSES` in reading order), or LEGALPDF_TRANSITION_ENCODER,
 //!   a folder holding tier 1's or tier 2's document encoder (`encoder`), run in the engine;
-//! - LEGALPDF_TRANSITION_RANKER, a ranker forest: its score, added to a candidate's local log-probability,
-//!   from the candidate's `RANKED` features;
-//! - LEGALPDF_TRANSITION_BEAM, how many whole readings a beam keeps (1, greedy, by default);
-//! - LEGALPDF_TRANSITION_WHOLE: the document read whole (`whole`): every line's move chosen at once by
-//!   its roles, numbers, notes and outline agreeing, in place of the walk; LEGALPDF_TRANSITION_HEADS, the
-//!   folder of its learned heads (LEGALPDF_TRANSITION_HEADS_FOLDS, a folder of k fitted out of fold,
 //!   what the decoding and the moves can hold; LEGALPDF_TRANSITION_DOC_ORDER=on, the reading's order read off the
 //!   successor head; LEGALPDF_TRANSITION_DOC_TIMES, each document's stages' times;
-//! - LEGALPDF_TRANSITION_JOINT, `weight,penalty`: the reading the joint stylesheet solve makes (`joint`),
-//!   the template prior's term weighted `weight` and a move against its template's role costing
-//!   `penalty`; LEGALPDF_TRANSITION_PRIOR, the template prior's forest (none: the roles weighed on the
-//!   reading alone);
 //! - LEGALPDF_TRANSITION_GRAMMAR, the grammar tables counted over legal text (`grammar`);
 //! - LEGALPDF_TRANSITION_CONFUSIONS, how recognition misreads the characters of a line's opening marker,
 //!   read too as each misreading would have it;
@@ -52,7 +42,6 @@ pub use legal_pdf_machine::grammar::{self, Tables};
 mod stylesheet;
 pub use stylesheet::*;
 mod joint;
-mod whole;
 #[cfg(feature = "encoder")]
 mod encoder;
 mod doc;
@@ -85,16 +74,7 @@ enum LocalScores {
 
 pub struct Settings {
     local: Option<LocalScores>,
-    ranker: Option<Forest>,
     labels: Option<PathBuf>,
-    beam: usize,
-    joint: Option<(f64, f64)>,
-    whole: bool,
-    heads: Option<whole::Heads>,
-    heads_folds: Vec<whole::Heads>,
-    whole_dump: Option<PathBuf>,
-    whole_weights: [f64; whole::WEIGHTS],
-    prior: Option<Forest>,
     #[cfg(feature = "encoder")]
     doc: Option<doc::Reader>,
     grammar: Option<grammar::Grammar>,
@@ -127,18 +107,6 @@ impl Settings {
         };
         Settings {
             local,
-            ranker: var("LEGALPDF_TRANSITION_RANKER").and_then(|path| forest(path, RANKED, 1)),
-            beam: std::env::var("LEGALPDF_TRANSITION_BEAM").ok().and_then(|w| w.parse().ok()).unwrap_or(1),
-            joint: std::env::var("LEGALPDF_TRANSITION_JOINT").ok().and_then(|v| {
-                let (weight, penalty) = v.split_once(',')?;
-                Some((weight.trim().parse().ok()?, penalty.trim().parse().ok()?))
-            }),
-            whole: std::env::var_os("LEGALPDF_TRANSITION_WHOLE").is_some(),
-            heads: var("LEGALPDF_TRANSITION_HEADS").and_then(|dir| whole::Heads::read(&dir).map_err(|e| eprintln!("transition parser: {e}")).ok()),
-            heads_folds: var("LEGALPDF_TRANSITION_HEADS_FOLDS").map(|dir| (0..).map(|k| dir.join(format!("fold{k}"))).take_while(|d| d.exists())
-                .filter_map(|d| whole::Heads::read(&d).map_err(|e| eprintln!("transition parser: {e}")).ok()).collect()).unwrap_or_default(),
-            whole_weights: var("LEGALPDF_TRANSITION_WHOLE_WEIGHTS").and_then(|path| whole::read_weights(&path).map_err(|e| eprintln!("transition parser: {e}")).ok()).unwrap_or(whole::PRIOR_WEIGHTS),
-            prior: var("LEGALPDF_TRANSITION_PRIOR").and_then(|path| forest(path, joint::PRIOR, joint::ROLES)),
             #[cfg(feature = "encoder")]
             doc: var("LEGALPDF_TRANSITION_DOC").and_then(|dir| {
                 let reorder = std::env::var("LEGALPDF_TRANSITION_DOC_ORDER").is_ok_and(|v| v == "on");
@@ -150,7 +118,6 @@ impl Settings {
         }
     }
 }
-
 
 /// Whether the transition parser runs on this parse.
 pub fn enabled() -> bool {
@@ -352,16 +319,10 @@ fn locals_of(s: &Settings, pages: &[Page], slots: &Slots, table: &LineTable, sha
     for k in 0..views.len() {
         let (line, local) = (&views[k], &locals[k]);
         let features: Vec<[f32; RANKED]> = candidates.iter().map(|m| ranked_features(&state, line, table.row(k), local, m)).collect();
-        let choice = match &s.ranker {
-            Some(ranker) => {
-                let scores: Vec<f64> = features.iter().map(|f| move_score(ranker, f)).collect();
-                (0..candidates.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b]).then(b.cmp(&a))).unwrap_or(0)
-            }
-            None => best_oracle.unwrap_or_else(|| {
-                candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume && !m.starts
-                    && (m.depth == 0 || usize::from(m.depth) == state.stack_depth(line, m))).unwrap_or(0)
-            }),
-        };
+        let choice = best_oracle.unwrap_or_else(|| {
+            candidates.iter().position(|m| m.class() == local.ranked[0] && m.reading.is_none() && m.note.is_none() && m.level <= 1 && !m.resume && !m.starts
+                && (m.depth == 0 || usize::from(m.depth) == state.stack_depth(line, m))).unwrap_or(0)
+        });
         if record.is_some_and(|(sha256, share)| drawn(sha256, k, share)) {
             for (c, f) in features.iter().enumerate() {
             }
@@ -398,20 +359,12 @@ fn parse(s: &Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fence
             Err(error) => eprintln!("transition parser DOC {sha256}: {error}"),
         }
     }
-    // The document read whole: every line's move chosen at once from the evidence alone, no first reading.
-    if s.whole {
-        let heads = if s.heads_folds.is_empty() { s.heads.as_ref() } else { Some(&s.heads_folds[fold_of(sha256, s.heads_folds.len())]) };
-        return moves;
-    }
     // templates); each template then carries how it read.
-    let first = walk(s, table, &views, locals, None, None).0;
+    let first = walk(table, &views, locals, None, None).0;
     sheet.read_back(&first);
     let views = views_of(s, pages, slots, evidence, fences, table, locals, sheet);
-    let moves = match (&s.ranker, s.beam) {
-            let (weight, penalty) = s.joint.unwrap_or_default();
-            joint::solve(ranker, s.prior.as_ref(), weight, penalty, table, &views, locals, sheet)
-        }
-        _ => {
+    let moves = {
+        {
                 let write = || -> std::io::Result<()> {
                     std::fs::create_dir_all(folder)?;
                     let bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
@@ -445,51 +398,6 @@ fn parse(s: &Settings, pages: &[Page], slots: &Slots, evidence: &Evidence, fence
 }
 
 
-
-/// The best whole reading a beam of `width` keeps: every reading kept extended by each of the line's
-/// candidates, scored by the ranker's log-probability of the candidate among the line's (its scores
-/// softmaxed per line) summed over the reading; the best `width` go on.
-fn beam(ranker: &Forest, width: usize, table: &LineTable, views: &[LineView], locals: &[Local]) -> Vec<Move> {
-    // Each move made, with the move before it on its reading.
-    let mut made: Vec<(Option<usize>, Move)> = Vec::new();
-    let mut readings: Vec<(State, f64, Option<usize>)> = vec![(State::default(), 0.0, None)];
-    for k in 0..views.len() {
-        let (line, local) = (&views[k], &locals[k]);
-        let mut extended: Vec<(usize, Move, f64)> = Vec::new();
-        for (r, (state, score, _)) in readings.iter().enumerate() {
-            let candidates = state.candidates(line, &classes_of(state, line, local, None));
-            let scores: Vec<f64> = candidates.iter().map(|m| move_score(ranker, &ranked_features(state, line, table.row(k), local, m))).collect();
-            let top = scores.iter().copied().fold(f64::MIN, f64::max);
-            let total: f64 = scores.iter().map(|x| (x - top).exp()).sum();
-            for (m, x) in candidates.into_iter().zip(scores) {
-                extended.push((r, m, score + (x - top) - total.ln()));
-            }
-        }
-        extended.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-        extended.truncate(width);
-        readings = extended.into_iter().map(|(r, m, score)| {
-            let mut state = readings[r].0.clone();
-            state.apply(line, &m);
-            made.push((readings[r].2, m));
-            (state, score, Some(made.len() - 1))
-        }).collect();
-    }
-    let mut moves = Vec::with_capacity(views.len());
-    let mut at = readings.first().and_then(|r| r.2);
-    while let Some(k) = at {
-        moves.push(made[k].1);
-        at = made[k].0;
-    }
-    moves.reverse();
-    moves
-}
-
-
-/// A candidate's score: its class's local log-probability, and the ranker's correction for its fit to the
-/// state (fitted from the local score as its base).
-fn move_score(ranker: &Forest, features: &[f32; RANKED]) -> f64 {
-    f64::from(features[0]) + ranker.scores(features)[0]
-}
 
 /// Which of `folds` folds a source falls in: the CRC-32 of its sha256 (zlib's), modulo `folds`.
 fn fold_of(sha256: &str, folds: usize) -> usize {
