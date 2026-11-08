@@ -15,23 +15,3 @@ pub const VETO_WORDS: u16 = 1 << 5;
 /// Tagged a heading by its source, but no numbered one, of several lines, in the body's type in
 /// capitals, or not larger with more space under it than over it.
 pub const VETO_TAGGED: u16 = 1 << 6;
-
-#[derive(serde::Serialize)]
-struct NotesTrace<'a> {
-    note: &'a [Option<NoteKind>],
-    paragraph_label: &'a [bool],
-    suppressed: &'a [bool],
-    running_head: &'a [bool],
-    heading: &'a [bool],
-}
-
-#[derive(serde::Serialize)]
-struct DecisionTrace<'a> {
-    role: &'a [Role],
-    rule: &'a [Rule],
-    unit: &'a [Option<Opening>],
-    joined: &'a [bool],
-    given: &'a [u8],
-    level: &'a [u8],
-    anchor: &'a [u32],
-}
