@@ -155,7 +155,6 @@ fn output(pages: &mut [Page],
     let doc = transition::over_tier0(pages, slots, evidence, &fences, geometry, outline, &identity.source_sha256, &notes, &decision, &table, &views);
     let mut diagnostics = std::mem::take(&mut fences.diagnostics);
     diagnostics.append(&mut notes.diagnostics);
-    diagnostics.append(&mut decision.diagnostics);
     if let Some(folder) = trace {
     }
     write_lines(pages, slots, evidence, &fences, &notes, &decision);
