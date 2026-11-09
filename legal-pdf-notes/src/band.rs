@@ -24,7 +24,7 @@
 use super::*;
 use legal_pdf_core::model::{Diagnostic, Line, Page};
 use legal_pdf_core::median;
-use legal_pdf_headings::headings::recognized_page;
+use legal_pdf_headings::recognized_page;
 use legal_pdf_layout::{ColumnKind, 
     aligned_note_body_among, band_geometry_top, columns_of, kept_items, line_center_x, line_width, margin_note_model,
     standalone_note_label, ColumnModel,
@@ -50,7 +50,7 @@ pub const BAND_HEADED: u8 = 1 << 5;
 pub const BAND_LAYOUT: u8 = 1 << 6;
 
 /// A note's kind: at its page's foot, or among the notes collected at a part's or the document's end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum NoteKind {
     Footnote,
     Endnote,
@@ -672,8 +672,8 @@ impl Band {
 /// Endnotes are notes: the body before them refers to them. Each run of consecutive pages read as
 /// endnotes keeps them only where a notes heading opens it, or where references earlier in the
 /// document (raised numbers, detached references) name at least half of its note numbers; else
-/// its lines are the body's, a numbered sequence the page-by-page reading took for notes. On the
-/// references keep 49 of the notes and give back 5,429 of the body. `notes` holds each page's note
+/// its lines are the body's, a numbered sequence the page-by-page reading took for notes.
+/// `notes` holds each page's note
 /// lines (places, with their kind).
 fn verify_endnotes(sheets: &[Sheet], notes: &mut [Vec<(usize, NoteKind)>]) {
     let endnote = |slot: usize, notes: &[Vec<(usize, NoteKind)>]| notes[slot].iter().any(|(_, kind)| *kind == NoteKind::Endnote);
