@@ -456,7 +456,6 @@ fn derive_document(
 
 
 
-
 /// A cached extraction through the structure stage, as a parse reads it, checked: the pages as the stage left them and the
 /// structure, its revision taken, with the extraction's diagnostics.
 fn corpus_structure(source_hash: &str, mut extracted: ExtractedPdf) -> Result<(ExtractedPdf, DocumentStructure)> {
@@ -558,7 +557,6 @@ pub(crate) fn parse_pdf(
     options: &ParseOptions,
     #[cfg_attr(not(feature = "ocr"), allow(unused_variables))] progress: RecognitionProgress<'_>,
 ) -> Result<Option<PdfDocument>> {
-    let _profile = profile::scope("parse_pdf");
     let source_hash = if let Some(bytes) = bytes {
         if bytes.is_empty() || bytes.len() > 100 * 1024 * 1024 || !bytes[..bytes.len().min(1024)].windows(5).any(|window| window == b"%PDF-") {
             return Err(Error::Message("PDF source bytes are invalid".to_owned()).failure(FailureKind::Corrupt));
