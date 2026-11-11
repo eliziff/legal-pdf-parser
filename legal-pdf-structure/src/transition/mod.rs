@@ -3,8 +3,7 @@
 //! 0's, the notes aside (`crate::emit`). A parse given a `Doc` (the engine's, where the request names DOC and its mode
 //! is promoted) reads with it. What else it reads is one value, `Settings`, filled once from the environment's
 //! LEGALPDF_TRANSITION_ names for the harnesses:
-//!   LEGALPDF_TRANSITION_DOC_ORDER=on, the reading's order read off the successor head; LEGALPDF_TRANSITION_DOC_TIMES,
-//!   each document's stages' times;
+//!   LEGALPDF_TRANSITION_DOC_TIMES, each document's stages' times;
 //! - LEGALPDF_TRANSITION_CONFUSIONS, how recognition misreads the characters of a line's opening marker, counted over
 //!   have it, in the line table both tiers read;
 //!   beside them (`<sha>.json`).
@@ -31,7 +30,7 @@ pub use doc::Reader as Doc;
 pub enum Doc {}
 #[cfg(not(feature = "encoder"))]
 impl Doc {
-    pub fn load(_: &Path, _: Option<&Path>, _: bool, _: bool) -> Result<Self, String> {
+    pub fn load(_: &Path, _: Option<&Path>, _: bool) -> Result<Self, String> {
         Err("this parser was built without DOC (the encoder feature)".to_owned())
     }
 }
@@ -59,7 +58,7 @@ impl Settings {
         Settings {
             #[cfg(feature = "encoder")]
             doc: var("LEGALPDF_TRANSITION_DOC").and_then(|dir| {
-                doc::Reader::load(&dir, None, std::env::var("LEGALPDF_TRANSITION_DOC_ORDER").is_ok_and(|v| v == "on"), std::env::var_os("LEGALPDF_TRANSITION_DOC_TIMES").is_some())
+                doc::Reader::load(&dir, None, std::env::var_os("LEGALPDF_TRANSITION_DOC_TIMES").is_some())
                     .map_err(|e| eprintln!("transition parser: {e}")).ok()
             }),
             confusions: var("LEGALPDF_TRANSITION_CONFUSIONS").map(|path| read_confusions(&path)).unwrap_or_default(),
