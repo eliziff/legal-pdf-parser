@@ -96,7 +96,7 @@ fn read_confusions(path: &Path) -> HashMap<char, Vec<(char, f32)>> {
 /// DOC's moves over tier 0's reading of a document (its notes and decision, `table` the line table both tiers read),
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn over_tier0(pages: &[Page], slots: &Slots, evidence: &Evidence, fences: &Fences, geometry: &crate::layout::Geometry, sha256: &str,
-    notes: &Notes, decision: &Decision, table: &LineTable, doc: Option<&Doc>) -> Option<Vec<Move>> {
+    notes: &Notes, decision: &Decision, table: &LineTable, views: &[LineView], doc: Option<&Doc>) -> Option<Vec<Move>> {
     let s = settings();
     #[cfg(feature = "encoder")]
     let reader = doc.or(s.doc.as_ref());
@@ -104,7 +104,6 @@ pub(crate) fn over_tier0(pages: &[Page], slots: &Slots, evidence: &Evidence, fen
     let reader = doc;
     let measures = table.measure(pages, slots, evidence, fences, geometry, notes, decision);
     let sheet = Stylesheet::read(slots, fences, table, &measures, decision);
-    let views = LineView::all(evidence, fences, table);
     let texts: Vec<&str> = fences.order.iter().map(|&slot| slots.line(pages, slot).text.as_str()).collect();
     let ids: Vec<&str> = fences.order.iter().map(|&slot| slots.line(pages, slot).id.as_str()).collect();
     let line_pages: Vec<usize> = fences.order.iter().map(|&slot| slots.page(slot)).collect();
@@ -132,7 +131,7 @@ pub(crate) fn over_tier0(pages: &[Page], slots: &Slots, evidence: &Evidence, fen
     }
     }
     #[cfg(feature = "encoder")]
-    return reader.and_then(|reader| reader.read(table, &measures, &views, &texts, &line_pages, &doc::Style::of(&sheet, table, &measures))
+    return reader.and_then(|reader| reader.read(table, &measures, views, &texts, &line_pages, &doc::Style::of(&sheet, table, &measures))
         .map_err(|error| eprintln!("transition parser DOC {sha256}: {error}")).ok());
     #[cfg(not(feature = "encoder"))]
     None
