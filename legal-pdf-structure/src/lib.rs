@@ -59,11 +59,12 @@ pub use doc::{Doc, Entry};
 pub const PARSE_VERSION: &str = "1";
 
 /// Where a parse is kept (`Entry`): its folder, and the key it is kept under (what made it), which its reader reads it
-/// back by.
+/// back by; and whether the entry keeps DOC's inputs too, which DOC reading the parse later and its fit read (`inputs`).
 #[derive(Clone, Copy)]
 pub struct Keep<'a> {
     pub folder: &'a Path,
     pub key: &'a str,
+    pub inputs: bool,
 }
 #[doc(hidden)]
 #[doc(hidden)]

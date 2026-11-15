@@ -35,7 +35,7 @@ pub use reader::Reader as Doc;
 pub enum Doc {}
 #[cfg(not(feature = "encoder"))]
 impl Doc {
-    pub fn load(_: &Path, _: Option<&Path>, _: bool) -> Result<Self, String> {
+    pub fn load(_: &Path, _: Option<&Path>, _: bool, _: usize) -> Result<Self, String> {
         Err("this parser was built without DOC (the encoder feature)".to_owned())
     }
 }
@@ -65,7 +65,7 @@ impl Settings {
             #[cfg(feature = "encoder")]
             #[cfg(feature = "encoder")]
             doc: var("LEGALPDF_DOC").and_then(|dir| {
-                reader::Reader::load(&dir, None, std::env::var_os("LEGALPDF_DOC_TIMES").is_some())
+                reader::Reader::load(&dir, None, std::env::var_os("LEGALPDF_DOC_TIMES").is_some(), 1)
                     .map_err(|e| eprintln!("DOC: {e}")).ok()
             }),
         }
@@ -91,6 +91,10 @@ pub(crate) fn over_tier0(pages: &[Page], slots: &Slots, evidence: &Evidence, fen
     let reader = doc.or(s.doc.as_ref());
     #[cfg(not(feature = "encoder"))]
     let reader = doc;
+        // (A parse kept for itself alone: DOC's inputs, its measuring's whole cost, are not made.)
+        }
+        return None;
+    }
     let measured = measure(pages, slots, evidence, fences, geometry, sha256, notes, decision, table, reader)?;
     }
     }
@@ -132,6 +136,7 @@ fn measure<'a>(pages: &'a [Page], slots: &Slots, evidence: &Evidence, fences: &F
         row
     }).collect();
 }
+
 
 /// The entry is keyed by what the parse read, not by the build that read it: a document this build reads as the last one
 /// did (the same arrays, lines and texts) keeps its targets and everything the fit made of them. The parse is kept under
