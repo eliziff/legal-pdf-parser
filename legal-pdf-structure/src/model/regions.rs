@@ -1,9 +1,9 @@
-//! a line of a region. The one vocabulary the decision's writer and the transition parser read.
+//! a line of a region. The one vocabulary the decision's writer and DOC read.
 
 use crate::model::{Edge, Role};
 use legal_pdf_core::model::{LineZone, NoteMode};
 
-pub(crate) const REGIONS: [&str; 17] = [
+pub const REGIONS: [&str; 17] = [
     "none", "text", "list_item", "heading", "quote", "note", "table", "contents", "caption", "headnote", "marginal_note",
     "furniture", "page_label", "line_label", "title", "note_quote", "provision",
 ];
@@ -60,7 +60,7 @@ pub(crate) fn zone_of(role: Role, edge: Option<Edge>, note: NoteMode) -> LineZon
 }
 
 /// marginal notes', furniture's, page and line labels'.
-pub(crate) fn stream_of(region: u8) -> usize {
+pub fn stream_of(region: u8) -> usize {
     match REGIONS[usize::from(region)] {
         "note" | "note_quote" => 1,
         "marginal_note" => 2,
