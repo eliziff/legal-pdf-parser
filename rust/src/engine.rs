@@ -7,8 +7,8 @@ use legal_pdf_ocr::{OcrOptions, OcrProvider, PreparedOcrProvider};
 use legal_pdf_structure::{Doc, StructureIdentity, StructureOutput};
 use legal_pdf_support::{profile, PdfDocument, PdfStatus};
 #[cfg(feature = "ppdoc")]
-use legal_pdf_support::{PPDocLayout, PPDocOptions};
-use legal_structure_model::{serialization_sha256, DetectionProfile, DocumentStructure, ScalarText, DOCUMENT_STRUCTURE_SCHEMA};
+use legal_pdf_support::PPDocLayout;
+use legal_structure_model::{serialization_sha256, DetectionProfile, DocumentStructure, DOCUMENT_STRUCTURE_SCHEMA};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,14 @@ use std::sync::{
 };
 use std::time::SystemTime;
 
-const EXTRACTION_CACHE_SCHEMA: &str = "legalpdf.extraction-cache.v3";
+// v4: a blank page (no text, no image) is not a page needing recognition.
+// v5: text painted inside a clip of no area is hidden, and no longer read.
+#[doc(hidden)]
+pub const EXTRACTION_CACHE_SCHEMA: &str = "legalpdf.extraction-cache.v5";
+/// What the layout model's reading (PP-DocLayout) gives, as its caches are keyed: raised when it changes.
+const LAYOUT_VERSION: &str = "1";
+/// How a page is drawn for recognition, as the rasters cached for it are keyed: raised when the drawing changes.
+const RASTER_VERSION: &str = "1";
 /// The recognizer's code a page's reading is cached under, alongside its provider's identity: a version, as extraction's
 /// schema is, never a fingerprint of source files, which discarded every recognized page on edits that read no page
 /// differently. Its value is the fingerprint the cache was written under (legal-pdf-parser f67cff9); a change to how a
@@ -230,11 +237,12 @@ impl legal_pdf_core::PdfOcrProvider for DeferredOcrProvider<'_> {
     }
 }
 
+#[doc(hidden)]
 #[derive(Serialize, Deserialize)]
-struct CachedExtraction<T = ExtractedPdf> {
-    schema_version: String,
-    source_sha256: String,
-    extraction: T,
+pub struct CachedExtraction<T = ExtractedPdf> {
+    pub schema_version: String,
+    pub source_sha256: String,
+    pub extraction: T,
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -264,11 +272,17 @@ fn validate_output_size(document: &PdfDocument, request: &PdfRequest) -> Result<
 fn document_identity() -> &'static Value {
     static IDENTITY: OnceLock<Value> = OnceLock::new();
     IDENTITY.get_or_init(|| {
-        json!({
-            "document_source_sha256": env!("LEGAL_PDF_DOCUMENT_SHA256"),
-            "extraction_source_sha256": env!("LEGAL_PDF_EXTRACTION_SHA256"),
-            "structure_source_sha256": legal_structure::ENGINE_SOURCE_SHA256,
-        })
+        let mut identity = json!({
+            "parse_version": legal_pdf_structure::PARSE_VERSION,
+            "extraction_schema": EXTRACTION_CACHE_SCHEMA,
+            "structure_version": legal_structure::ENGINE_VERSION,
+        });
+        // TEMP (remove before landing): a reading made with LEGALPDF_LEVERS set is cached apart from every other, under
+        // what it is set to; unset, the key is the one it was.
+        if let Ok(levers) = std::env::var("LEGALPDF_LEVERS") {
+            identity["levers"] = json!(levers);
+        }
+        identity
     })
 }
 
@@ -293,7 +307,7 @@ fn cache_key(
             .map(|_| RECOGNITION_CODE),
         "layout_provider": ppdoc_identity.map(|_| "ppdoc-lite"),
         "layout_provider_identity": ppdoc_identity,
-        "layout_source_sha256": ppdoc_identity.map(|_| env!("LEGAL_PDF_LAYOUT_SHA256")),
+        "layout_version": ppdoc_identity.map(|_| LAYOUT_VERSION),
         "ocr_pages": ocr_pages,
         "profile": semantic_profile,
     });
@@ -392,7 +406,8 @@ fn finish_recognition(
 
 /// A recognized extraction's structure, projected as the document consumers read, over the pages as the structure
 /// stage left them: its source fragments and line labels name those lines (a transcript's line number split off its line).
-fn derive_document(
+#[doc(hidden)]
+pub fn derive_document(
     mut extracted: ExtractedPdf,
     source_hash: &str,
     key: &str,
@@ -410,12 +425,10 @@ fn derive_document(
     }))
 }
 
-
-
-
 /// A cached extraction through the structure stage, as a parse reads it, checked: the pages as the stage left them and the
 /// structure, its revision taken, with the extraction's diagnostics.
-fn corpus_structure(source_hash: &str, mut extracted: ExtractedPdf) -> Result<(ExtractedPdf, DocumentStructure)> {
+#[doc(hidden)]
+pub fn corpus_structure(source_hash: &str, mut extracted: ExtractedPdf) -> Result<(ExtractedPdf, DocumentStructure)> {
     let mut derived = derive_extracted(&mut extracted, source_hash, None, None, None)?;
     derived.structure_graph.refresh_revision()?;
     Ok((extracted, derived.structure_graph))
@@ -538,6 +551,7 @@ pub(crate) fn parse_pdf(
     Ok(Some(document))
 }
 
+
 fn parsed_pdf(
     bytes: Option<&[u8]>,
     options: &PdfRequest,
@@ -561,7 +575,7 @@ fn parsed_pdf(
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let extracted = recognized_extraction(bytes, &source_hash, options, Some(&cache_root), providers, progress, require_cache_write, &prepared)?;
+    let mut extracted = recognized_extraction(bytes, &source_hash, options, Some(&cache_root), providers, progress, require_cache_write, &prepared)?;
     let parsed = derive_document(extracted, &source_hash, &key, options.profile, options.doc.as_ref(), None)?;
     validate_output_size(&parsed, options)?;
     let cache_path = parse_cache_root(&cache_root).join("documents").join(format!("{key}.json.gz"));
@@ -570,6 +584,8 @@ fn parsed_pdf(
         Err(error) if require_cache_write => return Err(error),
         Err(_) => {}
     }
+    // The parse's phases, written once it is read and kept.
+    profile::tallied();
     Ok(Some(parsed))
 }
 
@@ -634,13 +650,14 @@ pub fn pdf_cache_key(bytes: Option<&[u8]>, options: &PdfRequest) -> Result<Strin
 
 /// Where a PDF's finished extraction is kept: under the identity of what made it, by the PDF, packed
 /// (`write_gzip_packed`).
-fn prepared_path(root: &Path, identity: &str, source_hash: &str) -> PathBuf {
+#[doc(hidden)]
+pub fn prepared_path(root: &Path, identity: &str, source_hash: &str) -> PathBuf {
     root.join(identity).join(format!("{source_hash}.pack.gz"))
 }
 
-
 /// A finished extraction kept at `path`, read back (and its time touched, for the cache's pruning), where it is whole.
-fn kept_extraction(path: &Path) -> Option<ExtractedPdf> {
+#[doc(hidden)]
+pub fn kept_extraction(path: &Path) -> Option<ExtractedPdf> {
     let kept = profile::measure("extraction_cache_read", || read_gzip_packed::<ExtractedPdf>(path).ok())
         .filter(|kept| !kept.pages.is_empty() && kept.pages.len() == kept.separators.len())?;
     touch_cache(path);
@@ -672,19 +689,21 @@ fn source_hash(bytes: Option<&[u8]>, options: &PdfRequest) -> Result<String> {
 
 /// The providers a parse reads its pages with, prepared: its recognizer and the identity its
 /// readings are cached under, and its layout model.
-struct Providers {
+#[doc(hidden)]
+pub struct Providers {
     #[cfg(feature = "ocr")]
-    ocr_identity: Option<(String, String)>,
+    pub ocr_identity: Option<(String, String)>,
     #[cfg(feature = "ocr")]
-    ocr: Option<PreparedOcrProvider>,
+    pub ocr: Option<PreparedOcrProvider>,
     #[cfg(feature = "ppdoc")]
-    ppdoc: Option<PPDocLayout>,
+    pub ppdoc: Option<PPDocLayout>,
 }
 
 /// A PDF's pages as the structure stage receives them: extracted through the extraction cache under
 /// `cache_root`, recognized where they need it through the recognition cache (keyed by the OCR code
 /// and its provider alone, so no parser change discards a reading), and laid out by the layout
-fn recognized_extraction(
+#[doc(hidden)]
+pub fn recognized_extraction(
     bytes: &[u8],
     source_hash: &str,
     options: &PdfRequest,
@@ -698,7 +717,7 @@ fn recognized_extraction(
     let mut ocr_provider = {
         let identity = providers.ocr_identity.as_ref().map(|provider| (provider.0.as_str(), provider.1.as_str()));
         let recognition_key = serialization_sha256(&("legalpdf.recognition-cache.v1", source_hash, RECOGNITION_CODE, identity));
-        let raster_key = serialization_sha256(&("legalpdf.raster-cache.v1", source_hash, env!("LEGAL_PDF_RASTER_SHA256")));
+        let raster_key = serialization_sha256(&("legalpdf.raster-cache.v1", source_hash, RASTER_VERSION));
         let recognition_root = cache_root.map(|root| ocr_cache_root(root, options).join("recognition"));
         options.ocr.as_ref().zip(providers.ocr).map(|(options, prepared)| DeferredOcrProvider {
             options,
@@ -752,81 +771,3 @@ fn recognized_extraction(
 }
 
 
-fn structure_examples(graph: &DocumentStructure) -> Value {
-    use legal_structure_model::NodeKind;
-    let text = ScalarText::new(&graph.text);
-    let mut examples = BTreeMap::<String, Vec<Value>>::new();
-    for kind in [NodeKind::Heading, NodeKind::Section, NodeKind::Paragraph, NodeKind::ListItem, NodeKind::Footnote, NodeKind::Endnote] {
-        let nodes = graph.nodes.iter().filter(|node| node.kind == kind).collect::<Vec<_>>();
-        if nodes.is_empty() {
-            continue;
-        }
-        let mut slots = vec![0, nodes.len() / 2, nodes.len() - 1];
-        slots.dedup();
-        let example = |slot: usize| {
-            let node = nodes[slot];
-            let words = text.slice_utf16(node.range.start..node.range.end).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-            json!({
-                "id": node.id,
-                "text": words.chars().take(240).collect::<String>(),
-                "label": node.label,
-                "locator_kind": node.locator_kind,
-                "parent_id": node.parent_id,
-                "page_indexes": node.page_indexes,
-                "line_ids": node.line_ids,
-            })
-        };
-        examples.insert(kind.name().to_owned(), slots.into_iter().map(example).collect());
-    }
-    json!(examples)
-}
-
-#[doc(hidden)]
-pub fn corpus_check_cached_extraction(input: impl AsRef<Path>) -> Result<Value> {
-    let cached: CachedExtraction = read_gzip_json(input.as_ref())?;
-    if cached.schema_version != EXTRACTION_CACHE_SCHEMA || cached.source_sha256.len() != 64 || cached.extraction.pages.len() != cached.extraction.separators.len() {
-        return Err(Error::Message("invalid extraction cache".to_owned()));
-    }
-    let page_count = cached.extraction.pages.len();
-    let line_count = cached.extraction.pages.iter().map(|page| page.lines.len()).sum::<usize>();
-    let source_sha256 = cached.source_sha256.clone();
-    let (extracted, graph) = corpus_structure(&source_sha256, cached.extraction)?;
-    let graph = &graph;
-    // Each document's nodes, a line each, for reading two engines' graphs side by side.
-    if let Some(directory) = std::env::var_os("LEGALPDF_CORPUS_NODES") {
-        let line = |node: &legal_structure_model::StructureNode| {
-            format!("{} {} {:?} {:?}\n", serde_json::to_value(node.kind).unwrap_or_default(), node.label.as_deref().unwrap_or("_"), node.range, node.parent_id)
-        };
-        let lines = graph.nodes.iter().map(line).collect::<String>();
-        std::fs::write(Path::new(&directory).join(format!("{}.nodes.txt", &source_sha256[..16])), lines).map_err(|error| Error::Message(error.to_string()))?;
-    }
-    let count = |names: &mut dyn Iterator<Item = String>| names.fold(BTreeMap::<String, usize>::new(), |mut counts, name| {
-        *counts.entry(name).or_default() += 1;
-        counts
-    });
-    let by_kind = count(&mut graph.nodes.iter().map(|node| node.kind.name().to_owned()));
-    let sections = graph.nodes.iter().filter(|node| node.kind == legal_structure_model::NodeKind::Section);
-    let sections_by_locator_kind = count(&mut sections.map(|node| node.locator_kind.clone().unwrap_or_else(|| "unknown".to_owned())));
-    let heading_derived_sections = graph
-        .nodes
-        .iter()
-        .filter(|node| node.kind == legal_structure_model::NodeKind::Section && node.grammar.as_deref() == Some("accepted_heading"))
-        .count();
-    let structure = json!({
-        "schema_version": graph.schema_version,
-        "node_count": graph.nodes.len(),
-        "note_count": graph.nodes.iter().filter(|node| matches!(node.kind, legal_structure_model::NodeKind::Footnote | legal_structure_model::NodeKind::Endnote)).count(),
-        "by_kind": by_kind,
-        "sections_by_locator_kind": sections_by_locator_kind,
-        "heading_derived_section_count": heading_derived_sections,
-        "graph_sha256": serialization_sha256(graph),
-        "examples": structure_examples(graph),
-    });
-    Ok(json!({
-        "source_sha256": source_sha256,
-        "page_count": page_count,
-        "line_count": line_count,
-        "product_sha256": serialization_sha256(&(&extracted.pages, graph, &extracted.diagnostics)),
-        "structure": structure,
-    }))
-}
