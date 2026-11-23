@@ -1,4 +1,6 @@
-//! INT8 neural weights, and `config` metadata), and the paper's decoding of what they score into the parser's moves:
+//! Detect-Order-Construct (Wang et al., Pattern Recognition 2024) reads the model in
+//! doc.safetensors and decodes its scores into structural moves.
+//!
 //! - Detect, a page at a time, its lines' states then given their templates' across the document (the parser's
 //!   stylesheet, `stylesheet`: each template a node of its measured row and its lines' states) and each line its
 //!   outline anchor (the level the bookmarks name it at): each line's role, its successor
@@ -17,8 +19,6 @@
 //!   a constituent document's start emptying it; a heading's level, or a body unit's depth, its parent's and
 //!   its gap (how many levels under its parent it stands: the print may skip one).
 //!
-//! the moves cannot hold, not what the heads miss.
-//!
 //! A line's text is the text model's reading of it as Model2Vec reads one: its tokens (no special ones, the
 //! unknown token left out) averaged and scaled to unit length.
 
@@ -30,8 +30,8 @@ use crate::model::machine::lines::Measures;
 use crate::model::machine::lines::LineTable;
 use super::*;
 
-/// over (`RANKED_BODY`).
-const BODY: [u8; 7] = RANKED_BODY;
+/// Region types with a nesting depth in the body tree.
+pub const BODY: [u8; 7] = RANKED_BODY;
 /// A heading's or body unit's gap under its parent is one of 1..=GAPS levels.
 #[cfg(feature = "encoder")]
 pub const GAPS: usize = 4;
@@ -39,34 +39,34 @@ pub const GAPS: usize = 4;
 /// What the line heads say, as the decoding reads it: each line's role (`region * 2 + opens`), whether it
 /// opens a unit on its printed marker, whether it opens a constituent document, and the line it links to as
 /// its region's next (itself: none).
-struct Lines {
-    roles: Vec<usize>,
-    marked: Vec<bool>,
-    starts: Vec<bool>,
-    links: Vec<usize>,
+pub struct Lines {
+    pub roles: Vec<usize>,
+    pub marked: Vec<bool>,
+    pub starts: Vec<bool>,
+    pub links: Vec<usize>,
 }
 
 /// What the region heads say over the regions read (those of a role): each one's earlier part where it goes
 /// on in an earlier region's unit, its level or depth where it opens a heading or a body unit, and a note's
 /// region the region holding its mark.
-struct Units {
-    before: Vec<Option<usize>>,
-    level: Vec<usize>,
-    note: Vec<Option<usize>>,
+pub struct Units {
+    pub before: Vec<Option<usize>>,
+    pub level: Vec<usize>,
+    pub note: Vec<Option<usize>>,
 }
 
 /// The regions: the lines' groups under their links, each in reading order and the groups by their first
 /// lines; each one's role its lines' plurality (the first line's on a tie); the regions read (those of a role),
 /// and each read region's first line.
-struct Regions {
-    lines: Vec<Vec<usize>>,
-    roles: Vec<u8>,
-    read: Vec<usize>,
-    firsts: Vec<usize>,
+pub struct Regions {
+    pub lines: Vec<Vec<usize>>,
+    pub roles: Vec<u8>,
+    pub read: Vec<usize>,
+    pub firsts: Vec<usize>,
 }
 
 impl Regions {
-    fn of(lines: &Lines) -> Self {
+    pub fn of(lines: &Lines) -> Self {
         let n = lines.roles.len();
         let strict = |r: u8| !(BODY.contains(&r) && r != TABLE);
         let mut group: Vec<usize> = (0..n).collect();
@@ -132,12 +132,12 @@ impl Regions {
     }
 
     /// A read region's role.
-    fn role(&self, i: usize) -> u8 {
+    pub fn role(&self, i: usize) -> u8 {
         self.roles[self.read[i]]
     }
 
     /// Each of `n` lines' place among the regions read (`usize::MAX` for a line in none).
-    fn of_lines(&self, n: usize) -> Vec<usize> {
+    pub fn of_lines(&self, n: usize) -> Vec<usize> {
         let mut of_line = vec![usize::MAX; n];
         self.read
             .iter()
@@ -162,6 +162,7 @@ fn find(group: &mut [usize], k: usize) -> usize {
 /// Each line's marker from the line table: its numbering's family (its count and wrap, 0 for none), value (-1 for none)
 /// and prefix length. Where a line prints an ambiguous marker (Roman vs. alphabetic, such as `(i)`, `(v)` or `(x)`), the
 /// reading that continues a family seen earlier in the document is chosen over the first reading, so Construct's tree
+/// codes see the active sequence.
 pub fn line_markers(table: &LineTable) -> Vec<(i64, i64, i64)> {
     let encode = |reading: &crate::model::MarkerReading| -> (i64, i64, i64) {
         let (_, count, wrap) = marker_family(reading);
@@ -203,7 +204,7 @@ pub fn line_markers(table: &LineTable) -> Vec<(i64, i64, i64)> {
 }
 
 /// Whether a region is a note's.
-fn is_note(region: u8) -> bool {
+pub fn is_note(region: u8) -> bool {
     region == NOTE || region == NOTE_QUOTE
 }
 
@@ -238,6 +239,108 @@ fn margin_links(
 /// region before it of its role in its column's language (a paragraph past the page's foot, or read past the other
 /// column's lines): the region read last of that role and language, on its page or the page before (as Order pairs
 /// regions), its unit the one open in that stream. A region the margin numbers opens.
+/// Whether a region is eligible to trigger `side_by_side_pages` column reordering checks.
+#[cfg(feature = "encoder")]
+fn is_side_by_side_candidate(regions: &Regions, region_boxes: &[f32], r: usize) -> bool {
+    let role = regions.role(r);
+    if matches!(role, FURNITURE | PAGE_LABEL | LINE_LABEL | TABLE) {
+        return false;
+    }
+    if regions.lines[regions.read[r]].len() < 2 {
+        return false;
+    }
+    let width = region_boxes[r * 4 + 2] - region_boxes[r * 4];
+    width >= 0.18
+}
+
+/// Demotes unlabeled mid-page `NOTE` lines positioned above a page's labeled footnote band (or strictly trapped
+/// between body lines in the same horizontal column) back to `QUOTE`, and demotes narrow bare 1-3 digit `TABLE`
+/// superscripts to `TEXT` before region grouping.
+#[cfg(feature = "encoder")]
+fn clamp_mid_page_notes(
+    lines: &mut Lines,
+    type_probs: &mut [f32],
+    pages: &[usize],
+    boxes: &[f32],
+    views: &[LineView],
+    texts: &[&str],
+) {
+    let n = lines.roles.len();
+    let mut min_labeled_note_y0: HashMap<usize, f32> = HashMap::new();
+    let mut max_body_y0: HashMap<usize, f32> = HashMap::new();
+    let mut body_spans_by_page: HashMap<usize, Vec<(f32, f32, f32)>> = HashMap::new();
+    for k in 0..n {
+        let role = (lines.roles[k] / 2) as u8;
+        let (x0, y0, x1) = (boxes[k * 4], boxes[k * 4 + 1], boxes[k * 4 + 2]);
+        let pg = pages[k];
+        if role == NOTE && note_number(&views[k], texts[k]).is_some() {
+            min_labeled_note_y0
+                .entry(pg)
+                .and_modify(|m| *m = m.min(y0))
+                .or_insert(y0);
+        } else if (BODY.contains(&role) && role != TABLE) || role == HEADING {
+            max_body_y0
+                .entry(pg)
+                .and_modify(|m| *m = m.max(y0))
+                .or_insert(y0);
+            body_spans_by_page.entry(pg).or_default().push((y0, x0, x1));
+        }
+    }
+    let note_idx = usize::from(NOTE);
+    let note_quote_idx = usize::from(NOTE_QUOTE);
+    let quote_idx = usize::from(QUOTE);
+    let table_idx = usize::from(TABLE);
+    let text_idx = usize::from(TEXT);
+    for k in 0..n {
+        let role = (lines.roles[k] / 2) as u8;
+        if role == TABLE {
+            let trimmed = texts[k].trim();
+            let width = boxes[k * 4 + 2] - boxes[k * 4];
+            if !trimmed.is_empty()
+                && trimmed.len() <= 3
+                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                && width < 0.08
+            {
+                lines.roles[k] = text_idx * 2 + (lines.roles[k] % 2);
+                if type_probs.len() >= (k + 1) * 17 {
+                    let base = k * 17;
+                    type_probs[base + text_idx] += type_probs[base + table_idx];
+                    type_probs[base + table_idx] = 0.0;
+                }
+            }
+            continue;
+        }
+        if role != NOTE || note_number(&views[k], texts[k]).is_some() {
+            continue;
+        }
+        let pg = pages[k];
+        let (x0, y0, x1) = (boxes[k * 4], boxes[k * 4 + 1], boxes[k * 4 + 2]);
+        let above_labeled_note = min_labeled_note_y0.get(&pg).is_some_and(|&ny| y0 < ny - 1e-3)
+            && max_body_y0.get(&pg).is_some_and(|&by| y0 < by - 1e-3);
+        let trapped_between_body = min_labeled_note_y0.get(&pg).is_none()
+            && body_spans_by_page.get(&pg).is_some_and(|spans| {
+                let above = spans
+                    .iter()
+                    .any(|&(by, bx0, bx1)| by < y0 - 1e-3 && bx0 < x1 + 0.15 && x0 < bx1 + 0.15);
+                let below = spans
+                    .iter()
+                    .any(|&(by, bx0, bx1)| by > y0 + 1e-3 && bx0 < x1 + 0.15 && x0 < bx1 + 0.15);
+                above && below
+            });
+        if above_labeled_note || trapped_between_body {
+            lines.roles[k] = quote_idx * 2 + (lines.roles[k] % 2);
+            if type_probs.len() >= (k + 1) * 17 {
+                let base = k * 17;
+                type_probs[base + quote_idx] +=
+                    type_probs[base + note_idx] + type_probs[base + note_quote_idx];
+                type_probs[base + note_idx] = 0.0;
+                type_probs[base + note_quote_idx] = 0.0;
+            }
+        }
+    }
+}
+
+/// The blocks a page's lines form under `links`, as `Moves` from those lines.
 #[cfg(feature = "encoder")]
 fn goes_on_in_column(
     before: &mut [Option<usize>],
@@ -247,6 +350,8 @@ fn goes_on_in_column(
     t0: &[u8],
     views: &[LineView],
     pages: &[usize],
+    boxes: &[f32],
+    texts: &[&str],
 ) {
     let mut last: HashMap<(u8, bool), usize> = HashMap::new();
     for (i, &first) in regions.firsts.iter().enumerate() {
@@ -262,10 +367,31 @@ fn goes_on_in_column(
             && views[first].margin().is_none()
             && views[first].count().is_none()
         {
-            before[i] = last
-                .get(&key)
-                .copied()
-                .filter(|&earlier| pages[regions.firsts[earlier]] + 1 >= pages[first]);
+            before[i] = last.get(&key).copied().filter(|&earlier| {
+                let prev_page = pages[regions.firsts[earlier]];
+                if prev_page + 1 < pages[first] {
+                    return false;
+                }
+                if prev_page < pages[first] {
+                    let r_lines = &regions.lines[regions.read[earlier]];
+                    if r_lines.len() >= 2 {
+                        let max_w = r_lines
+                            .iter()
+                            .map(|&k| boxes[k * 4 + 2] - boxes[k * 4])
+                            .fold(0.0f32, f32::max);
+                        if let Some(&last_k) = r_lines.last() {
+                            let last_w = boxes[last_k * 4 + 2] - boxes[last_k * 4];
+                            let t_clean = texts[last_k]
+                                .trim()
+                                .trim_end_matches(['"', '\u{201D}', '\u{2019}', '\'', ')', ']']);
+                            if last_w < 0.72 * max_w && t_clean.ends_with(['.', '!', '?']) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            });
         }
         last.insert(key, i);
     }
@@ -306,7 +432,8 @@ fn insert_scored(
     levels
 }
 
-fn insert(
+/// The same decoding over every pair's probabilities (`parent`, `sibling`, n a row).
+pub fn insert(
     parent: &[f32],
     sibling: &[f32],
     gaps: &[usize],
@@ -336,6 +463,7 @@ fn insert(
 }
 
 /// A note's number: its label's where the label reader found one, else an arabic reading's, else the figures
+/// its text opens on ("27" of "27 Ibid"), else 0 for a note symbol, as a reference
 /// mark's value is (`evidence::references`).
 pub fn note_number(line: &LineView, text: &str) -> Option<u32> {
     line.label()
@@ -357,7 +485,7 @@ pub fn note_number(line: &LineView, text: &str) -> Option<u32> {
 /// (at its level or depth, counting on its marker where the line is marked, a note on its number); a line of a
 /// unit another unit of its stream came before goes on with it by name (its first line); a note answers the
 /// marks of its number in the region its link names.
-fn moves_of(
+pub fn moves_of(
     lines: &Lines,
     regions: &Regions,
     units: &Units,
@@ -437,6 +565,7 @@ fn moves_of(
         if !(moves[first].opens && is_note(regions.role(i))) {
             continue;
         }
+        // Of the region's marks of its number, those on the lines `only` names, where it names any. A note
         // the heads pair with no mark, or one of no number, answers none: never the last of its number the text set.
         let marks: Vec<(u32, u32, u32)> = moves[first]
             .note
@@ -468,7 +597,7 @@ pub fn resets(firsts: &[usize], starts: &[bool]) -> Vec<bool> {
         .collect()
 }
 
-/// Each line's box (its x0, y0, x1, y1), four a line: what the reader and the fit read of where a line stands.
+/// Each line's box (its x0, y0, x1, y1), four a line: what the reader reads of where a line stands.
 pub fn boxes(measures: &Measures) -> Vec<f32> {
     let corners = [feature("x0"), feature("y0"), feature("x1"), feature("y1")];
     measures
@@ -514,10 +643,6 @@ pub fn sections(
     }
     (sections, enclosing)
 }
-
-
-
-
 
 pub const DOC_KINDS: [&str; 15] = [
     "none",
@@ -593,11 +718,19 @@ pub fn decode_options() -> &'static Decode {
     })
 }
 
-
-
 // ------------------------------------------------------------------------------------------------- the model
 #[cfg(feature = "encoder")]
 pub use model::Reading;
+
+/// Which decisions are fixed after a caller edits the decoded lines.
+#[derive(Default)]
+pub struct Fixed {
+    pub regions: bool,
+    pub starts: bool,
+    pub links: bool,
+}
+
+pub type EditLines<'a> = dyn Fn(&mut Lines, &[usize]) -> Fixed + 'a;
 #[cfg(feature = "encoder")]
 pub use model::{Reader, TextModel};
 
@@ -970,43 +1103,16 @@ mod model {
     impl TextModel {
         pub fn load(path: &Path) -> std::result::Result<Self, String> {
             let bundle = resolve_bundle_path(path);
-            if bundle.is_file() {
-                let bytes = std::fs::read(&bundle)
-                    .map_err(|e| format!("{}: {e}", bundle.display()))?;
-                return Self::load_bytes(&bytes);
-            }
-            #[derive(serde::Deserialize)]
-            struct Fields {
-                normalize: bool,
-            }
-            #[derive(serde::Deserialize)]
-            struct TokJson {
-                model: TokModel,
-            }
-            #[derive(serde::Deserialize)]
-            struct TokModel {
-                unk_id: Option<u32>,
-                vocab: Vec<(String, f32)>,
-            }
-            let fields: Fields = serde_json::from_str(
-                &std::fs::read_to_string(path.join("docparse.json"))
-                    .map_err(|e| format!("docparse.json: {e}"))?,
-            )
-            .map_err(|e| format!("docparse.json: {e}"))?;
-            let tok: TokJson = serde_json::from_str(
-                &std::fs::read_to_string(path.join("tokenizer.json"))
-                    .map_err(|e| format!("tokenizer.json: {e}"))?,
-            )
-            .map_err(|e| format!("tokenizer.json: {e}"))?;
-            let unknown = tok.model.unk_id.unwrap_or(1);
-            Ok(Self {
-                unigram: Unigram::from_pieces(
-                    tok.model.vocab.iter().map(|(s, p)| (s.as_str(), *p)),
-                    unknown,
-                ),
+            let bytes = std::fs::read(&bundle).map_err(|e| format!("{}: {e}", bundle.display()))?;
+            Self::load_bytes(&bytes)
+        }
+
+        pub fn from_vocabulary(vocab: &[(String, f32)], unknown: u32, normalize: bool) -> Self {
+            Self {
+                unigram: Unigram::from_pieces(vocab.iter().map(|(s,p)| (s.as_str(), *p)), unknown),
                 embeddings: None,
-                normalize: fields.normalize,
-            })
+                normalize,
+            }
         }
 
         pub fn load_bytes(bytes: &[u8]) -> std::result::Result<Self, String> {
@@ -1174,12 +1280,13 @@ mod model {
             .0
     }
 
-    /// A document as DOC reads it: its inputs (`inputs::Inputs`), its line table and line views, its lines' texts, and
+    /// Model inputs for a single document.
     pub struct Reading<'a> {
         pub inputs: &'a super::inputs::Inputs,
         pub table: &'a LineTable,
         pub views: &'a [LineView<'a>],
         pub texts: &'a [&'a str],
+        pub edit: Option<&'a EditLines<'a>>,
     }
 
     /// A document's lines read in, before Detect (`Reader::begin`).
@@ -1267,12 +1374,14 @@ mod model {
             table: &LineTable,
             views: &[LineView],
             texts: &[&str],
+            edit: Option<&EditLines<'_>>,
         ) -> std::result::Result<Vec<Move>, String> {
             self.read_many(&[Reading {
                 inputs,
                 table,
                 views,
                 texts,
+                edit,
             }])
             .pop()
             .unwrap_or_else(|| Ok(Vec::new()))
@@ -1434,6 +1543,8 @@ mod model {
             det: Detected,
             embedded: f64,
         ) -> std::result::Result<Vec<Move>, String> {
+            let (inputs, table, views, texts, edit) =
+                (doc.inputs, doc.table, doc.views, doc.texts, doc.edit);
             let (n, runs) = (begun.n, &begun.runs);
             let d = self.meta.d;
             let link_dim = self.meta.link_dim.max(1);
@@ -1456,6 +1567,19 @@ mod model {
             let decode = decode_options();
             let mut type_probs = vec![0f32; if decode.vote || decode.joint { n * 17 } else { 0 }];
             let mut p_opens = vec![0f32; if decode.joint { n } else { 0 }];
+            let softmax_into = |src: &[f32], dst: &mut [f32]| {
+                let top = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut total = 0.0f32;
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    let e = (s - top).exp();
+                    *d = e;
+                    total += e;
+                }
+                let inv = total.recip();
+                for d in dst.iter_mut() {
+                    *d *= inv;
+                }
+            };
             let mut at_pair = 0usize;
             for &(start, end) in runs {
                 let l = end - start;
@@ -1487,46 +1611,49 @@ mod model {
                         det.flags[(start + i) * 2 + 1] > decode.start,
                     );
                 }
-                let mut succ_terms = vec![self.meta.line_far[0]; l * l];
-                let mut pred_terms = vec![self.meta.line_far[1]; l * l];
-                for i in 0..l {
-                    for j in i..=(i + det.window).min(l - 1) {
-                        succ_terms[i * l + j] = det.near_succ[at_pair];
-                        pred_terms[j * l + i] = det.near_pred[at_pair];
-                        at_pair += 1;
-                    }
-                }
-                let mut succ_probs = vec![0f32; l * l];
-                let mut row_buf = Vec::with_capacity(det.window + 1);
+                let w_stride = det.window + 1;
+                let mut pred_terms = vec![self.meta.line_far[1]; l * w_stride];
+                let mut succ_probs = vec![0f32; l * w_stride];
+                let mut row_buf = Vec::with_capacity(w_stride);
                 for i in 0..l {
                     row_buf.clear();
                     let j_end = (i + det.window).min(l - 1);
                     let qi = &det.succ_q[(start + i) * link_dim..(start + i + 1) * link_dim];
                     for j in i..=j_end {
                         let kj = &det.succ_k[(start + j) * link_dim..(start + j + 1) * link_dim];
-                        row_buf.push(dot_slice(qi, kj) + succ_terms[i * l + j]);
+                        row_buf.push(dot_slice(qi, kj) + det.near_succ[at_pair]);
+                        let j_start = j.saturating_sub(det.window);
+                        pred_terms[j * w_stride + (i - j_start)] = det.near_pred[at_pair];
+                        at_pair += 1;
                     }
-                    let sm = softmax_rows(&row_buf, j_end - i + 1);
-                    succ_probs[i * l + i..=i * l + j_end].copy_from_slice(&sm);
+                    let span = j_end - i + 1;
+                    softmax_into(
+                        &row_buf,
+                        &mut succ_probs[i * w_stride..i * w_stride + span],
+                    );
                 }
-                let mut pred_probs = vec![0f32; l * l];
+                let mut pred_probs = vec![0f32; l * w_stride];
                 for j in 0..l {
                     row_buf.clear();
                     let i_start = j.saturating_sub(det.window);
                     let qj = &det.pred_q[(start + j) * link_dim..(start + j + 1) * link_dim];
-                    for i in i_start..=j {
+                    for (k, i) in (i_start..=j).enumerate() {
                         let ki = &det.pred_k[(start + i) * link_dim..(start + i + 1) * link_dim];
-                        row_buf.push(dot_slice(qj, ki) + pred_terms[j * l + i]);
+                        row_buf.push(dot_slice(qj, ki) + pred_terms[j * w_stride + k]);
                     }
-                    let sm = softmax_rows(&row_buf, j - i_start + 1);
-                    pred_probs[j * l + i_start..=j * l + j].copy_from_slice(&sm);
+                    let span = j - i_start + 1;
+                    softmax_into(
+                        &row_buf,
+                        &mut pred_probs[j * w_stride..j * w_stride + span],
+                    );
                 }
                 if decode.joint {
                     let mut candidates: Vec<(usize, usize)> = Vec::new();
                     for i in 0..l {
                         let j_end = (i + det.window).min(l - 1);
                         if let Some(best_j) = (i + 1..=j_end).max_by(|&a, &b| {
-                            succ_probs[i * l + a].total_cmp(&succ_probs[i * l + b])
+                            succ_probs[i * w_stride + (a - i)]
+                                .total_cmp(&succ_probs[i * w_stride + (b - i)])
                         }) {
                             candidates.push((i, best_j));
                         }
@@ -1534,7 +1661,8 @@ mod model {
                     for j in 1..l {
                         let i_start = j.saturating_sub(det.window);
                         if let Some(best_i) = (i_start..j).max_by(|&a, &b| {
-                            pred_probs[j * l + a].total_cmp(&pred_probs[j * l + b])
+                            pred_probs[j * w_stride + (a - i_start)]
+                                .total_cmp(&pred_probs[j * w_stride + (b - i_start)])
                         }) {
                             candidates.push((best_i, j));
                         }
@@ -1557,11 +1685,12 @@ mod model {
                             if rb == TABLE && j > i + 1 && p_opens[b] > 0.30 {
                                 return None;
                             }
-                            let link_lo = (clamp_p(succ_probs[i * l + j])
-                                / clamp_p(succ_probs[i * l + i]))
+                            let j_start = j.saturating_sub(det.window);
+                            let link_lo = (clamp_p(succ_probs[i * w_stride + (j - i)])
+                                / clamp_p(succ_probs[i * w_stride]))
                             .ln()
-                                + (clamp_p(pred_probs[j * l + i])
-                                    / clamp_p(pred_probs[j * l + j]))
+                                + (clamp_p(pred_probs[j * w_stride + (i - j_start)])
+                                    / clamp_p(pred_probs[j * w_stride + (j - j_start)]))
                                 .ln();
                             if link_lo < -0.5 {
                                 return None;
@@ -1593,10 +1722,16 @@ mod model {
                 } else {
                     // Legacy mode (`no_joint`): link both heads choose, or successor's sure one; none into opening role.
                     for i in 0..l {
-                        let next = i + argmax(&succ_probs[i * l + i..i * l + l]);
-                        let back = argmax(&pred_probs[next * l..next * l + next + 1]);
+                        let j_end = (i + det.window).min(l - 1);
+                        let next =
+                            i + argmax(&succ_probs[i * w_stride..i * w_stride + (j_end - i + 1)]);
+                        let next_start = next.saturating_sub(det.window);
+                        let back = next_start
+                            + argmax(
+                                &pred_probs[next * w_stride..next * w_stride + (next - next_start + 1)],
+                            );
                         if next != i
-                            && (back == i || succ_probs[i * l + next] > decode.sure)
+                            && (back == i || succ_probs[i * w_stride + (next - i)] > decode.sure)
                             && lines.roles[start + next] % 2 == 0
                         {
                             lines.links[start + i] = start + next;
@@ -1612,7 +1747,12 @@ mod model {
                     .count()
                     .is_some_and(|number| views[k].readings().iter().any(|r| r.value == number))
             });
+            let fixed = edit.map(|apply| apply(&mut lines, pages)).unwrap_or_default();
+            if !fixed.regions {
+                clamp_mid_page_notes(&mut lines, &mut type_probs, pages, boxes, views, texts);
+            }
             let mut regions = Regions::of(&lines);
+            if decode.vote && !fixed.regions {
                 regions.vote(&type_probs);
             }
             let count = regions.read.len();
@@ -1677,7 +1817,7 @@ mod model {
                     }
                     let mut side_by_side = false;
                     for (idx, &a) in page_regs.iter().enumerate() {
-                        if matches!(regions.role(a), FURNITURE | PAGE_LABEL | LINE_LABEL) {
+                        if !is_side_by_side_candidate(&regions, &region_boxes, a) {
                             continue;
                         }
                         let (ax0, ay0, ax1, ay1) = (
@@ -1688,7 +1828,7 @@ mod model {
                         );
                         let ah = (ay1 - ay0).max(1e-3);
                         for &b in &page_regs[idx + 1..] {
-                            if matches!(regions.role(b), FURNITURE | PAGE_LABEL | LINE_LABEL) {
+                            if !is_side_by_side_candidate(&regions, &region_boxes, b) {
                                 continue;
                             }
                             let (bx0, by0, bx1, by1) = (
@@ -1917,6 +2057,7 @@ mod model {
                 )
             };
             if let Some(ref logits) = region_logits {
+                if decode.vote && !fixed.regions && decode.order_w > 0.0 && logits.len() >= count * 17
                 {
                     let refinable = |r: u8| {
                         (BODY.contains(&r) && r != TABLE)
@@ -1958,6 +2099,7 @@ mod model {
                     }
                 }
             }
+            if !fixed.starts {
                 if let Some(ref reg_start) = region_start {
                     lines.starts.fill(false);
                     for (i, &first) in regions.firsts.iter().enumerate() {
@@ -2032,7 +2174,22 @@ mod model {
                     && (role(i) == MARGINAL_NOTE) == (role(j) == MARGINAL_NOTE)
                     && !(role(i) == MARGINAL_NOTE && pages[firsts[j]] > pages[firsts[i]])
                     && !(firsts[i] + 1..=firsts[j]).any(|k| lines.starts[k]);
-                if before[j].is_none() && !after[i] && !opens && same_stream {
+                let has_intervening_opener = (i + 1..j).any(|m| {
+                    let rm = role(m);
+                    rm == HEADING
+                        || (matches!(rm, TEXT | QUOTE)
+                            && stream_of(rm) == stream_of(role(i))
+                            && views[firsts[m]].translation() == views[firsts[i]].translation()
+                            && (lines.roles[firsts[m]] % 2 == 1
+                                || views[firsts[m]].margin().is_some()
+                                || views[firsts[m]].count().is_some()))
+                });
+                if before[j].is_none()
+                    && !after[i]
+                    && !opens
+                    && same_stream
+                    && !has_intervening_opener
+                {
                     (before[j], after[i]) = (Some(i), true);
                 }
             }
@@ -2044,6 +2201,8 @@ mod model {
                 &inputs.t0,
                 views,
                 pages,
+                boxes,
+                texts,
             );
             lap(2, &mut since);
             // The trees over the regions that open a unit, headings and the body's apart.
