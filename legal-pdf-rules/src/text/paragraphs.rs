@@ -404,6 +404,27 @@ fn indents_first_lines(block: &[&Line]) -> bool {
     (1..block.len()).filter(|&slot| indented(slot)).count() >= 2
 }
 
+struct BlockMetrics {
+    measure: f64,
+    right_edge: f64,
+    flush: f64,
+}
+
+impl BlockMetrics {
+    fn of(block: &[&Line], scan: bool) -> Self {
+        let measure = block.iter().map(|line| width(line)).fold(0.0, f64::max);
+        let right_edge = block.iter().map(|line| line.bbox[2]).fold(f64::MIN, f64::max);
+        let flush = if scan {
+            let mut lefts = block.iter().map(|line| line.bbox[0]).collect::<Vec<_>>();
+            lefts.sort_by(f64::total_cmp);
+            lefts[lefts.len() / 4]
+        } else {
+            0.0
+        };
+        Self { measure, right_edge, flush }
+    }
+}
+
 /// Does `b` begin a new paragraph after `a` inside one visual block? The rule that says so,
 /// by name. Where first lines are set in from the `margin`, every line set in begins one and
 /// a short line ends none by itself.
@@ -411,7 +432,7 @@ fn starts_paragraph(
     a: &Line,
     b: &Line,
     same_row: bool,
-    block: &[&Line],
+    metrics: &BlockMetrics,
     after: Option<&Line>,
     margin: Option<f64>,
     pitch: &Pitch,
@@ -434,17 +455,12 @@ fn starts_paragraph(
     let centered = ((a.bbox[0] + a.bbox[2]) / 2.0 - (b.bbox[0] + b.bbox[2]) / 2.0).abs() < 2.0 * cw
         && (a.bbox[0] - b.bbox[0]).abs() > 1.5 * cw;
     let following = first_word_width(b) + 1.5 * cw;
-    let measure = block.iter().map(|line| width(line)).fold(0.0, f64::max);
+    let measure = metrics.measure;
     // Would b's first word have fit at the end of a?
     let fits = if centered {
         width(a) + following < measure
     } else {
-        block
-            .iter()
-            .map(|line| line.bbox[2])
-            .fold(f64::MIN, f64::max)
-            - a.bbox[2]
-            > following
+        metrics.right_edge - a.bbox[2] > following
     };
     if enumerator_re().is_match(&b.text) && (terminal || fits) {
         return Some("enumerator");
@@ -468,9 +484,7 @@ fn starts_paragraph(
         // opening on it missed a quarter of the paragraph openings between body lines (recall 0.76
         // on kept text layers, 0.67 on our recognition); these rules find 2,498 and 1,356 more of
         // them, at 1,152 and 506 false openings.
-        let mut lefts = block.iter().map(|line| line.bbox[0]).collect::<Vec<_>>();
-        lefts.sort_by(f64::total_cmp);
-        let flush = lefts[lefts.len() / 4];
+        let flush = metrics.flush;
         let short = pitch.measure.width > 0.0 && width(a) < 0.75 * pitch.measure.width;
         let line = if pitch.measure.line > 0.0 {
             pitch.measure.line
@@ -591,6 +605,7 @@ pub fn paragraphs_of(
             let block = &run[block_start..k];
             assigned[from + block_start] = Some(next);
             let indented = indents_first_lines(block);
+            let metrics = BlockMetrics::of(block, pitch.scan);
             for j in 1..block.len() {
                 let margin = indented.then(|| margin_at(block, j));
                 next += usize::from(
@@ -598,7 +613,7 @@ pub fn paragraphs_of(
                         block[j - 1],
                         block[j],
                         same_row(block_start + j),
-                        block,
+                        &metrics,
                         block.get(j + 1).copied(),
                         margin,
                         &pitch,
