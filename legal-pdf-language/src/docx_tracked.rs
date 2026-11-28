@@ -694,6 +694,10 @@ pub fn resolve_tracked_changes(bytes: &[u8], ids: &[String], accept: bool) -> Re
 }
 
 
+#[cfg(feature = "editing")]
+mod text_op_edits {
+    use super::*;
+
 /// Where a text op runs on the accepted text: all of it, each (or the `occurrence`th, from 1) place `text` stands, from
 /// the first place `from_text` stands to the next of `to_text`, or spans the address layer resolved on the same text.
 #[derive(Deserialize)]
@@ -839,3 +843,6 @@ pub fn apply_text_ops(bytes: &[u8], ops: &[TextOpRequest], author: &str, mode: E
         else { apply_tracked_edits(bytes, &edits, author, mode)? };
     Ok(TextOpsApplied { edits, reports, replacement_count: changes.len() })
 }
+}
+#[cfg(feature = "editing")]
+pub use text_op_edits::*;

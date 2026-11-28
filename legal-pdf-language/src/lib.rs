@@ -8,8 +8,10 @@ pub use error::{Error, Result};
 mod docx;
 mod docx_spans;
 mod docx_toa;
+#[cfg(feature = "editing")]
 mod docx_compare;
 mod docx_tracked;
+#[cfg(feature = "editing")]
 mod text_ops;
 mod process;
 
@@ -24,7 +26,10 @@ pub use docx_toa::{
     DocxTableDelivery, PinpointLink, StandaloneTableOfAuthorities, StandaloneToaEntry, StandaloneToaGroup,
 };
 pub use docx_tracked::{apply_tracked_edits, docx_body_text, docx_tracked_change_ids, insert_tracked_blocks, resolve_tracked_changes,
-    apply_text_ops, AppliedChange, BlockInsert, BlockPosition, EditDiffSegment, EditError, EditInput, EditMode, TextOpReport, TextOpRequest,
-    TextOpsApplied, TextScope, TextSpan, TrackedEdits};
+    AppliedChange, BlockInsert, BlockPosition, EditDiffSegment, EditError, EditInput, EditMode, TrackedEdits};
+#[cfg(feature = "editing")]
+pub use docx_tracked::{apply_text_ops, TextOpReport, TextOpRequest, TextOpsApplied, TextScope, TextSpan};
+#[cfg(feature = "editing")]
 pub use text_ops::{TextOpNote, TextOpParams};
+#[cfg(feature = "editing")]
 pub use docx_compare::{compare_docx_versions, CompareAbstention, CompareChange, CompareKind, ComparedVersions};
