@@ -28,6 +28,7 @@ pub const EXTRACTION_CACHE_SCHEMA: &str = "legalpdf.extraction-cache.v5";
 /// What the layout model's reading (PP-DocLayout) gives, as its caches are keyed: raised when it changes.
 const LAYOUT_VERSION: &str = "1";
 /// How a page is drawn for recognition, as the rasters cached for it are keyed: raised when the drawing changes.
+#[cfg(feature = "ocr")]
 const RASTER_VERSION: &str = "1";
 /// The recognizer's code a page's reading is cached under, alongside its provider's identity: a version, as extraction's
 /// schema is, never a fingerprint of source files, which discarded every recognized page on edits that read no page
@@ -356,10 +357,11 @@ fn derive_extracted(
     semantic_profile: Option<DetectionProfile>,
     doc: Option<&crate::contract::DocOptions>,
     dump: Option<legal_pdf_structure::Keep<'_>>,
+    pdf_bytes: Option<&[u8]>,
 ) -> Result<StructureOutput> {
     let mode = if extracted.pages.iter().any(|page| page.source != "native") { "recognized" } else { "born-digital" };
     let doc = doc.filter(|_| DOC_PROMOTED.contains(&mode)).map(loaded_doc).transpose()?;
-    let mut derived = legal_pdf_structure::derive(
+    let mut derived = legal_pdf_structure::derive_with_pdf(
         &mut extracted.pages,
         &extracted.separators,
         &extracted.outline,
@@ -371,6 +373,7 @@ fn derive_extracted(
         std::env::var_os("LEGALPDF_DECISION_TRACE").map(PathBuf::from).as_deref(),
         doc.as_deref(),
         dump,
+        pdf_bytes,
     )?;
     extracted.diagnostics.append(&mut derived.diagnostics);
     Ok(derived)
@@ -414,15 +417,27 @@ fn finish_recognition(
 /// stage left them: its source fragments and line labels name those lines (a transcript's line number split off its line).
 #[doc(hidden)]
 pub fn derive_document(
-    mut extracted: ExtractedPdf,
+    extracted: ExtractedPdf,
     source_hash: &str,
     key: &str,
     semantic_profile: Option<DetectionProfile>,
     doc: Option<&crate::contract::DocOptions>,
     dump: Option<legal_pdf_structure::Keep<'_>>,
 ) -> Result<PdfDocument> {
+    derive_document_with_pdf(extracted, source_hash, key, semantic_profile, doc, dump, None)
+}
+
+fn derive_document_with_pdf(
+    mut extracted: ExtractedPdf,
+    source_hash: &str,
+    key: &str,
+    semantic_profile: Option<DetectionProfile>,
+    doc: Option<&crate::contract::DocOptions>,
+    dump: Option<legal_pdf_structure::Keep<'_>>,
+    pdf_bytes: Option<&[u8]>,
+) -> Result<PdfDocument> {
     let derived = profile::measure("derive_document", || {
-        derive_extracted(&mut extracted, source_hash, semantic_profile, doc, dump)
+        derive_extracted(&mut extracted, source_hash, semantic_profile, doc, dump, pdf_bytes)
     })?;
     let document_status = if extracted.diagnostics.is_empty() { PdfStatus::Ready } else { PdfStatus::Degraded };
     let qualities = extracted.pages.iter().map(|page| page.text_quality).collect();
@@ -435,7 +450,7 @@ pub fn derive_document(
 /// structure, its revision taken, with the extraction's diagnostics.
 #[doc(hidden)]
 pub fn corpus_structure(source_hash: &str, mut extracted: ExtractedPdf) -> Result<(ExtractedPdf, DocumentStructure)> {
-    let mut derived = derive_extracted(&mut extracted, source_hash, None, None, None)?;
+    let mut derived = derive_extracted(&mut extracted, source_hash, None, None, None, None)?;
     derived.structure_graph.refresh_revision()?;
     Ok((extracted, derived.structure_graph))
 }
@@ -672,7 +687,7 @@ fn parsed_pdf(
     };
     let mut extracted = recognized_extraction(bytes, &source_hash, options, Some(&cache_root), providers, progress, require_cache_write, &prepared)?;
     oracle_text(&mut extracted, &source_hash);
-    let parsed = derive_document(extracted, &source_hash, &key, options.profile, options.doc.as_ref(), None)?;
+    let parsed = derive_document_with_pdf(extracted, &source_hash, &key, options.profile, options.doc.as_ref(), None, Some(bytes))?;
     validate_output_size(&parsed, options)?;
     let cache_path = parse_cache_root(&cache_root).join("documents").join(format!("{key}.json.gz"));
     match profile::measure("document_cache_write", || write_gzip_json(&cache_path, &parsed)) {
