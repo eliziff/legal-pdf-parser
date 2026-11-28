@@ -5,10 +5,11 @@ edition = "2021"
 license = "MIT"
 
 [features]
-default = ["spellcheck"]
+default = ["spellcheck", "editing"]
 # The TypeScript declaration of what it returns the engine (native/legal-structure-node's export-types).
 binding-types = ["dep:ts-rs"]
-spellcheck = ["dep:spellbook"]
+editing = ["dep:fancy-regex"]
+spellcheck = ["editing", "dep:spellbook"]
 
 [dependencies]
 thiserror = "2.0"
@@ -22,7 +23,7 @@ unicode-normalization = "0.1"
 # The minimal changes an assistant's edit makes (src/docx_tracked.rs).
 diff-match-patch-rs = { path = "../vendor/diff-match-patch-rs" }
 # The text ops' lookarounds and spelling (src/text_ops.rs).
-fancy-regex = "0.19"
+fancy-regex = { version = "0.19", optional = true }
 spellbook = { version = "0.4", optional = true }
 quick-xml = "0.42"
 regex = "1.11"
