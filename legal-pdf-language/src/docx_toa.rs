@@ -219,11 +219,16 @@ fn field(code: &str, result: &str) -> String {
         escaped(code), text_element("w:t", result))
 }
 
-/// Word's sort of a table's entries (ICU's root collation, as the book's).
+/// Word's sort of a table's entries (case- and diacritic-folded NFKD, with byte-order tie-break).
 fn entry_order(left: &str, right: &str) -> std::cmp::Ordering {
-    static COLLATOR: LazyLock<icu_collator::CollatorBorrowed<'static>> =
-        LazyLock::new(|| icu_collator::Collator::try_new(Default::default(), Default::default()).expect("collator"));
-    COLLATOR.compare(left, right)
+    use unicode_normalization::UnicodeNormalization;
+    let fold = |text: &str| -> String {
+        text.nfkd()
+            .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    fold(left).cmp(&fold(right)).then_with(|| left.cmp(right))
 }
 
 const CATEGORY_NAMES: [(u8, &str); 7] = [(1, "Cases"), (2, "Legislation"), (3, "Other sources"), (4, "Rules"), (5, "Secondary sources"),
