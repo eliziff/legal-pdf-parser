@@ -18,6 +18,7 @@ use crate::glyph_names::glyph_name_to_string;
 /// resource root. Reading the maps from disk at that path fails once the
 /// checkout is gone, so the files are embedded and the directory is only
 /// consulted when `PDF_INSPECTOR_BCMAPS_DIR` points at a replacement.
+#[cfg(feature = "builtin-cmaps")]
 static BUILTIN_CMAPS: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/external/bcmaps");
 
@@ -2496,9 +2497,17 @@ fn read_builtin_cmap_file(name: &str) -> Option<Cow<'static, [u8]>> {
     if let Some(bytes) = read_bcmap_override(name) {
         return Some(Cow::Owned(bytes));
     }
-    BUILTIN_CMAPS
-        .get_file(name)
-        .map(|file| Cow::Borrowed(file.contents()))
+    #[cfg(feature = "builtin-cmaps")]
+    {
+        BUILTIN_CMAPS
+            .get_file(name)
+            .map(|file| Cow::Borrowed(file.contents()))
+    }
+    #[cfg(not(feature = "builtin-cmaps"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 fn parse_binary_cmap(data: &[u8]) -> Result<ToUnicodeCMap, String> {
