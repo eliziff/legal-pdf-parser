@@ -15,6 +15,46 @@ use legal_pdf_core::regex;
 use legal_pdf_core::{flag_share, off_grid_sizes, BOLD};
 use std::collections::{HashMap, HashSet};
 
+/// Precomputed horizontal body-line spans on one page/band for `column_bounds` lookups.
+pub struct BodyColumns {
+    spans: Vec<(f64, f64)>,
+    min_left: f64,
+    max_left: f64,
+    min_right: f64,
+    max_right: f64,
+}
+
+impl BodyColumns {
+    /// Collects the `(left, right)` bounds of every line selected by `body` on `page`.
+    pub fn new(page: &Page, body: impl Fn(usize) -> bool) -> Self {
+        let mut spans = Vec::new();
+        let (mut min_left, mut max_left, mut min_right, mut max_right) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for (slot, line) in page.lines.iter().enumerate() {
+            if body(slot) {
+                let (l, r) = (line.bbox[0], line.bbox[2]);
+                spans.push((l, r));
+                min_left = min_left.min(l);
+                max_left = max_left.max(l);
+                min_right = min_right.min(r);
+                max_right = max_right.max(r);
+            }
+        }
+        Self { spans, min_left, max_left, min_right, max_right }
+    }
+
+    fn bounds(&self, line: &Line) -> (f64, f64) {
+        let (l, r) = (line.bbox[0], line.bbox[2]);
+        if !self.spans.is_empty() && self.max_left < r && l < self.min_right {
+            return (self.min_left.min(l), self.max_right.max(r));
+        }
+        self.spans
+            .iter()
+            .filter(|&&(left, right)| left < r && l < right)
+            .fold((l, r), |(acc_l, acc_r), &(left, right)| (acc_l.min(left), acc_r.max(right)))
+    }
+}
+
 /// A line set at its paragraph's leading under the line before it (`prior`), a full line that ends
 /// no sentence, carries that sentence on ("... Hogg and" / "A. A. Bushell, ..."): its initial is no
 /// enumerator. A title above it stops short of its column's edge. The line before is the one the
@@ -26,6 +66,17 @@ pub fn continues_prose_from(
     prior: usize,
     slot: usize,
     body: impl Fn(usize) -> bool,
+) -> bool {
+    let columns = BodyColumns::new(page, body);
+    continues_prose_from_columns(page, prior, slot, &columns)
+}
+
+/// Same as [`continues_prose_from`], reusing precomputed [`BodyColumns`] for the page/band.
+pub fn continues_prose_from_columns(
+    page: &Page,
+    prior: usize,
+    slot: usize,
+    columns: &BodyColumns,
 ) -> bool {
     let (prior, line) = (&page.lines[prior], &page.lines[slot]);
     let height = line.bbox[3] - line.bbox[1];
@@ -53,28 +104,15 @@ pub fn continues_prose_from(
     if ended_before_call {
         return false;
     }
-    let (left, right) = column_bounds(page, prior, body);
+    let (left, right) = columns.bounds(prior);
     let indented_start =
         line.bbox[0] - left >= height * 0.75 && line.bbox[0] - prior.bbox[0] >= height * 0.5;
     !indented_start && prior.bbox[2] >= right - (right - left) * 0.1
 }
 
-/// The horizontal `[left, right]` span of the page's body column overlapping `line`.
-fn column_bounds(page: &Page, line: &Line, body: impl Fn(usize) -> bool) -> (f64, f64) {
-    page.lines
-        .iter()
-        .enumerate()
-        .filter(|(other_slot, other)| {
-            body(*other_slot) && other.bbox[0] < line.bbox[2] && line.bbox[0] < other.bbox[2]
-        })
-        .fold((line.bbox[0], line.bbox[2]), |(left, right), (_, other)| {
-            (left.min(other.bbox[0]), right.max(other.bbox[2]))
-        })
-}
-
-/// Whether a line runs its column: the page's body lines beside it, those `body` names, give the column's measure.
-fn runs_the_column(page: &Page, line: &Line, body: impl Fn(usize) -> bool) -> bool {
-    let (left, right) = column_bounds(page, line, body);
+/// Whether a line runs its column: `columns` gives its page/band's body measure.
+fn runs_the_column(line: &Line, columns: &BodyColumns) -> bool {
+    let (left, right) = columns.bounds(line);
     line.bbox[2] >= right - (right - left) * 0.1
 }
 
@@ -88,9 +126,21 @@ pub fn carries_a_sentence_onto(
     next: usize,
     body: impl Fn(usize) -> bool,
 ) -> bool {
+    let followed_by_body = body(next);
+    let columns = BodyColumns::new(page, body);
+    carries_a_sentence_onto_columns(page, slot, next, followed_by_body, &columns)
+}
+
+/// Same as [`carries_a_sentence_onto`], reusing precomputed [`BodyColumns`] and `followed_by_body`.
+pub fn carries_a_sentence_onto_columns(
+    page: &Page,
+    slot: usize,
+    next: usize,
+    followed_by_body: bool,
+    columns: &BodyColumns,
+) -> bool {
     let line = &page.lines[slot];
     let height = line.bbox[3] - line.bbox[1];
-    let followed_by_body = body(next);
     let next = &page.lines[next];
     let text = line.text.trim_end();
     let following = next.text.trim_end();
@@ -103,7 +153,7 @@ pub fn carries_a_sentence_onto(
         && next.bbox[1] - line.bbox[3] < height * 0.5
         && sentence_ended(following)
         && !following.ends_with('?')
-        && runs_the_column(page, line, body)
+        && runs_the_column(line, columns)
         && !legal_structure_lines::analysis::has_citation_signal(&format!("{text} {following}"))
 }
 

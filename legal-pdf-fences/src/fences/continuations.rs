@@ -1,6 +1,8 @@
 //! How each line goes on with the line before it, and the statute's running heads its spine bears out.
 use crate::model::fences::{Continuation, Fences};
-use crate::rules::headings::native::{body_flow_edge, carries_a_sentence_onto, continues_prose_from};
+use crate::rules::headings::native::{
+    body_flow_edge, carries_a_sentence_onto_columns, continues_prose_from_columns, BodyColumns,
+};
 use crate::model::{Evidence, Role, Rule, Slot, Slots};
 use crate::rules::notes::lines::reference_wrapped_onto;
 use crate::text::paragraphs::continues_onto;
@@ -35,6 +37,7 @@ pub fn read_continuations(fences: &mut Fences, pages: &[Page], slots: &Slots) {
     };
     for runs in &streams {
         for (k, run) in runs.iter().enumerate() {
+            let mut columns: Option<BodyColumns> = None;
             for (j, &slot) in run.iter().enumerate() {
                 let Some(prior) = (if j > 0 {
                     Some(run[j - 1])
@@ -62,12 +65,15 @@ pub fn read_continuations(fences: &mut Fences, pages: &[Page], slots: &Slots) {
                     };
                     if reference_wrapped_onto(&page.lines, at) {
                         Some(Continuation::Reference)
-                    } else if carries_a_sentence_onto(page, prior_at, at, body) {
-                        Some(Continuation::Sentence)
-                    } else if continues_prose_from(page, prior_at, at, body) {
-                        Some(Continuation::Prose)
                     } else {
-                        None
+                        let cols = columns.get_or_insert_with(|| BodyColumns::new(page, body));
+                        if carries_a_sentence_onto_columns(page, prior_at, at, body(at), cols) {
+                            Some(Continuation::Sentence)
+                        } else if continues_prose_from_columns(page, prior_at, at, cols) {
+                            Some(Continuation::Prose)
+                        } else {
+                            None
+                        }
                     }
                 };
             }
