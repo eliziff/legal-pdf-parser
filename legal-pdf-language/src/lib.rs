@@ -19,7 +19,10 @@ pub use docx::{
     MAX_DOCX_SUPRA_BYTES,
 };
 pub use docx_spans::{write_docx_spans, DocxEdit, DocxSpanWrite, DocxSpansWritten, DocxUnit};
-pub use docx_toa::{apply_table_of_authorities, DocxAuthorityMark, DocxLinkedAuthority, DocxTableDelivery, PinpointLink};
+pub use docx_toa::{
+    apply_table_of_authorities, render_standalone_table_of_authorities, DocxAuthorityMark, DocxLinkedAuthority,
+    DocxTableDelivery, PinpointLink, StandaloneTableOfAuthorities, StandaloneToaEntry, StandaloneToaGroup,
+};
 pub use docx_tracked::{apply_tracked_edits, docx_body_text, docx_tracked_change_ids, insert_tracked_blocks, resolve_tracked_changes,
     apply_text_ops, AppliedChange, BlockInsert, BlockPosition, EditDiffSegment, EditError, EditInput, EditMode, TextOpReport, TextOpRequest,
     TextOpsApplied, TextScope, TextSpan, TrackedEdits};

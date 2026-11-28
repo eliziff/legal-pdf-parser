@@ -732,3 +732,144 @@ pub fn apply_table_of_authorities(bytes: &[u8], units: &[DocxUnit], marks: &[Doc
     }
     crate::docx::write_docx_files(&files)
 }
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(optional_fields = nullable))]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneToaEntry {
+    pub name: String,
+    pub italic: usize,
+    pub cited_at: String,
+    pub tab: String,
+    pub tab_number: String,
+    pub source_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneToaGroup {
+    pub label: String,
+    pub entries: Vec<StandaloneToaEntry>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneTableOfAuthorities {
+    pub delivery: DocxTableDelivery,
+    pub subtitle: String,
+    pub tabs: bool,
+    pub location_header: String,
+    pub groups: Vec<StandaloneToaGroup>,
+}
+
+/// Renders a standalone Table of Authorities Word document (ruled table, linked list, or dotted-leader list).
+pub fn render_standalone_table_of_authorities(spec: &StandaloneTableOfAuthorities) -> Result<Vec<u8>> {
+    let linked = spec.delivery == DocxTableDelivery::LinkedAppend;
+    let heading = |text: &str| format!("<w:p><w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"120\"/></w:pPr>{}</w:p>", run(text, "<w:b/>"));
+    let mut links: Vec<String> = Vec::new();
+    let hyperlink = |links: &mut Vec<String>, url: &str, inner: String| {
+        links.push(url.to_owned());
+        format!("<w:hyperlink r:id=\"rId{}\">{inner}</w:hyperlink>", links.len() + 1)
+    };
+    let citation = |links: &mut Vec<String>, entry: &StandaloneToaEntry| {
+        let runs = label_runs(&entry.name, entry.italic, "");
+        match entry.source_url.as_deref() {
+            Some(url) if !url.is_empty() => hyperlink(links, url, runs),
+            _ => runs,
+        }
+    };
+    let has_cited_at = spec.groups.iter().any(|group| group.entries.iter().any(|entry| !entry.cited_at.is_empty() && entry.cited_at != "—"));
+    let mut body = heading(if linked { "TABLE OF AUTHORITIES" } else { "Table of Authorities" });
+    if !linked && !spec.subtitle.is_empty() {
+        body += &format!("<w:p>{}</w:p>", run(&spec.subtitle, "<w:i/>"));
+    }
+    if spec.groups.is_empty() {
+        body += &format!("<w:p>{}</w:p>", run("No authorities.", ""));
+    } else if spec.delivery == DocxTableDelivery::RuledAppend {
+        let width = 9360i64;
+        let columns: Vec<i64> = [if spec.tabs { vec![864] } else { vec![] },
+            vec![width - if spec.tabs { 864 } else { 0 } - if has_cited_at { 1872 } else { 0 }],
+            if has_cited_at { vec![1872] } else { vec![] }].concat();
+        let p = |runs: &str, align: &str, keep: bool| format!("<w:p><w:pPr>{}<w:spacing w:before=\"40\" w:after=\"40\"/><w:jc w:val=\"{align}\"/></w:pPr>{runs}</w:p>",
+            if keep { "<w:keepNext/>" } else { "" });
+        let cell = |runs: &str, col: usize, center: bool, extra: &str, keep: bool| format!(
+            "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>{extra}</w:tcPr>{}</w:tc>", columns[col], p(runs, if center { "center" } else { "left" }, keep));
+        let row = |cells: String, props: &str| format!("<w:tr><w:trPr><w:cantSplit/>{props}</w:trPr>{cells}</w:tr>");
+        let heads: Vec<&str> = [if spec.tabs { vec!["Tab"] } else { vec![] }, vec!["Authority"],
+            if has_cited_at { vec![spec.location_header.as_str()] } else { vec![] }].concat();
+        let header = row(heads.iter().enumerate().map(|(i, h)| cell(&run(h, "<w:b/>"), i, spec.tabs && i == 0,
+            "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"D9D9D9\"/>", false)).collect(), "<w:tblHeader/>");
+        let mut rows = String::new();
+        let span = format!("<w:gridSpan w:val=\"{}\"/>", columns.len());
+        for group in &spec.groups {
+            if spec.groups.len() > 1 {
+                rows += &row(cell(&run(&group.label, "<w:b/>"), 0, false, &span, true), "");
+            }
+            for entry in &group.entries {
+                let t = if spec.tabs { cell(&run(&entry.tab_number, ""), 0, true, "", false) } else { String::new() };
+                let c = cell(&citation(&mut links, entry), if spec.tabs { 1 } else { 0 }, false, "", false);
+                let l = if has_cited_at { cell(&run(if entry.cited_at == "—" { "" } else { &entry.cited_at }, ""), columns.len() - 1, false, "", false) } else { String::new() };
+                rows += &row(format!("{t}{c}{l}"), "");
+            }
+        }
+        let borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map(|s| format!("<w:{s} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")).concat();
+        body += &format!("<w:tbl><w:tblPr><w:tblW w:w=\"{width}\" w:type=\"dxa\"/><w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type=\"fixed\"/>\
+            <w:tblCellMar><w:top w:w=\"29\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/><w:bottom w:w=\"29\" w:type=\"dxa\"/><w:right w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>\
+            <w:tblGrid>{}</w:tblGrid>{header}{rows}</w:tbl><w:p/>", columns.iter().map(|c| format!("<w:gridCol w:w=\"{c}\"/>")).collect::<String>());
+    } else if linked {
+        let blue = "<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>";
+        for (index, entry) in spec.groups.iter().flat_map(|g| &g.entries).enumerate() {
+            let cite = citation(&mut links, entry);
+            let link = entry.source_url.as_deref().filter(|u| !u.is_empty()).map_or(String::new(), |u|
+                format!("<w:r><w:br/></w:r>{}", hyperlink(&mut links, u, run(u, blue))));
+            body += &format!("<w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr>{}{cite}{link}</w:p>", run(&format!("{}. ", index + 1), ""));
+        }
+    } else {
+        let width = 9360i64;
+        let stop0 = if has_cited_at { if spec.tabs { width - 1100 } else { width } } else { width };
+        let tabs_xml = format!("{}{}",
+            if has_cited_at { format!("<w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"{stop0}\"/>") } else { String::new() },
+            if spec.tabs { format!("<w:tab w:val=\"right\" w:leader=\"{}\" w:pos=\"{width}\"/>", if has_cited_at { "none" } else { "dot" }) } else { String::new() });
+        let right = if has_cited_at || spec.tabs { width - stop0 + 720 } else { 0 };
+        let tabbed = |text: &str| format!("<w:r><w:tab/>{}</w:r>", text_element("w:t", text));
+        for group in &spec.groups {
+            body += &heading(&group.label);
+            for entry in &group.entries {
+                let c = if has_cited_at { tabbed(if entry.cited_at == "—" { "" } else { &entry.cited_at }) } else { String::new() };
+                let t = if spec.tabs { tabbed(&entry.tab) } else { String::new() };
+                body += &format!("<w:p><w:pPr><w:tabs>{tabs_xml}</w:tabs><w:spacing w:after=\"80\"/><w:ind w:left=\"220\" w:right=\"{right}\" w:hanging=\"220\"/></w:pPr>{}{c}{t}</w:p>", citation(&mut links, entry));
+            }
+        }
+    }
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>";
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>";
+    let link_rels: String = links.iter().enumerate().map(|(i, url)| format!(
+        "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",
+        i + 2, escaped(url))).collect();
+    let doc_rels = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>{link_rels}</Relationships>");
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:color w:val=\"000000\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr></w:rPrDefault></w:docDefaults>\
+<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr></w:style></w:styles>";
+    let document = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<w:body>{body}<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr></w:body></w:document>");
+    crate::docx::write_docx_files(&[
+        ("[Content_Types].xml".into(), content_types.as_bytes().to_vec()),
+        ("_rels/.rels".into(), rels.as_bytes().to_vec()),
+        ("word/_rels/document.xml.rels".into(), doc_rels.as_bytes().to_vec()),
+        ("word/styles.xml".into(), styles.as_bytes().to_vec()),
+        ("word/document.xml".into(), document.into_bytes()),
+    ])
+}
