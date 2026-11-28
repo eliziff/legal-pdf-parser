@@ -229,6 +229,7 @@ fn normalize_ellipses(text: &str, params: &TextOpParams) -> Result<String> {
 
 /// Canadian English, with US English beside it where BEAVER_SPELLING_DICTIONARY names it ("en-CA,en-US"), each with
 /// the drafting terms neither holds.
+#[cfg(feature = "spellcheck")]
 static SPELLERS: LazyLock<Vec<spellbook::Dictionary>> = LazyLock::new(|| {
     const LEGAL: &str = "arguendo assignee assignor bailee bailor chattel choate covenantor covenantee delegee disseisin emolument \
         estop estoppel garnishee garnishor gravamen hereinabove hereinbelow indemnitee indemnitor indemnitors indemnitees laches \
@@ -254,6 +255,7 @@ static SPELLERS: LazyLock<Vec<spellbook::Dictionary>> = LazyLock::new(|| {
 
 /// Possible misspellings flagged, never changed: quoted text, short words, acronyms, mixed case and a citation's
 /// neighbourhood are out of scope, and a proper-noun-shaped word is flagged without lookalikes.
+#[cfg(feature = "spellcheck")]
 fn check_spelling(text: &str, notes: &mut Notes) {
     static QUOTED: LazyLock<Regex> = LazyLock::new(|| pattern(r#""[^"\n]*"|“[^“”\n]*”"#));
     static WORD: LazyLock<Regex> = LazyLock::new(|| pattern(r"\p{L}[\p{L}'’]*"));
@@ -312,7 +314,12 @@ pub(crate) fn run_text_op(op: &str, text: &str, params: &TextOpParams) -> Result
         "title_case" => title_case(text),
         "replace_text" => replace_text(text, params, &mut notes)?,
         "sentence_spacing" => sentence_spacing(text, params, &mut notes)?,
-        "check_spelling" => { check_spelling(text, &mut notes); text.to_owned() }
+        "check_spelling" => {
+            #[cfg(feature = "spellcheck")]
+            { check_spelling(text, &mut notes); text.to_owned() }
+            #[cfg(not(feature = "spellcheck"))]
+            return Err(Error::Message("Spellchecking is not enabled in this build".to_owned()));
+        }
         "straighten_quotes" => text.chars().map(|character| match character { '“' | '”' | '„' | '‟' => '"', '‘' | '’' | '‚' | '‛' => '\'', other => other }).collect(),
         "curl_quotes" => curl_quotes(text, &mut notes),
         "collapse_double_spaces" => INDENT.replace_all(text, |caps: &regex::Captures| caps.get(1).map_or(" ", |indent| indent.as_str()).to_owned()).into_owned(),
