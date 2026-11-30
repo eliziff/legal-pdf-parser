@@ -18,6 +18,13 @@ pub(crate) struct Run {
     fragment: usize,
 }
 
+/// A non-empty manuscript edit replacement: where it stands in the rendered text and which source span it replaced.
+struct EditSpan {
+    target: ScalarRange,
+    source: ScalarRange,
+    fragment: usize,
+}
+
 fn fault(message: &str) -> Error {
     Error::Message(message.to_owned())
 }
@@ -42,15 +49,17 @@ fn note(node: &StructureNode) -> bool {
     matches!(node.kind, NodeKind::Footnote | NodeKind::Endnote)
 }
 
-/// A line's text with its manuscript edits applied (UTF-16 offsets in the line), and the stretches of it left
-/// unchanged: each its start and end in the output and its start in the line, in UTF-16.
+/// A line's text with its manuscript edits applied (UTF-16 offsets in the line), the stretches left
+/// unchanged `(out_start, out_end, src_start)`, and replaced stretches `(out_start, out_end, src_start, src_end)`.
+#[allow(clippy::type_complexity)]
 fn edited(
     text: &str,
     edits: &[(usize, usize, String)],
-) -> Result<(String, Vec<(usize, usize, usize)>)> {
+) -> Result<(String, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize, usize)>)> {
     let source = ScalarText::new(text);
     let mut output = String::with_capacity(text.len());
     let mut kept = Vec::new();
+    let mut replaced = Vec::new();
     let (mut cursor, mut prior) = (0, None);
     for (start, end, replacement) in edits {
         if start > end || *start < cursor || prior.is_some_and(|prior| *start <= prior) {
@@ -65,6 +74,11 @@ fn edited(
         let at = utf16_len(&output);
         kept.push((at, at + utf16_len(unchanged), cursor));
         output.push_str(unchanged);
+        let edit_at = utf16_len(&output);
+        let rep_len = utf16_len(replacement);
+        if rep_len > 0 && *start < *end {
+            replaced.push((edit_at, edit_at + rep_len, *start, *end));
+        }
         output.push_str(replacement);
         cursor = *end;
         prior = Some(*start);
@@ -73,13 +87,14 @@ fn edited(
     let at = utf16_len(&output);
     kept.push((at, at + utf16_len(rest), cursor));
     output.push_str(rest);
-    Ok((output, kept))
+    Ok((output, kept, replaced))
 }
 
 /// Writes the structure's rendered text and each node's rendered membership, ranges and range; the runs it is made of.
 pub(crate) fn render(pages: &[Page], structure: &mut DocumentStructure) -> Result<Vec<Run>> {
     let mut text = String::with_capacity(structure.text.len());
     let mut runs = Vec::new();
+    let mut edit_spans = Vec::<EditSpan>::new();
     {
         let fragment_of: HashMap<&str, usize> = structure
             .source_fragments
@@ -145,7 +160,7 @@ pub(crate) fn render(pages: &[Page], structure: &mut DocumentStructure) -> Resul
                         Error::Message(format!("Missing PDF source fragment {}", line.id))
                     })?;
                     let fragment = &structure.source_fragments[at];
-                    let (normalized, kept) = edited(&line.text, edits)?;
+                    let (normalized, kept, replaced) = edited(&line.text, edits)?;
                     let trimmed = normalized.trim();
                     if line.text.is_empty() || trimmed.is_empty() {
                         continue;
@@ -185,6 +200,22 @@ pub(crate) fn render(pages: &[Page], structure: &mut DocumentStructure) -> Resul
                             });
                         }
                     }
+                    for (rep_start, rep_end, src_s, src_e) in replaced {
+                        let (start, end) = (rep_start.max(leading), rep_end.min(trailing));
+                        if start < end {
+                            edit_spans.push(EditSpan {
+                                target: ScalarRange {
+                                    start: position + start - leading,
+                                    end: position + end - leading,
+                                },
+                                source: ScalarRange {
+                                    start: fragment.range.start + src_s,
+                                    end: fragment.range.start + src_e,
+                                },
+                                fragment: at,
+                            });
+                        }
+                    }
                     text.push_str(trimmed);
                     position += utf16_len(trimmed);
                     previous_owner = Some(owner);
@@ -201,12 +232,12 @@ pub(crate) fn render(pages: &[Page], structure: &mut DocumentStructure) -> Resul
         } else {
             &node.ranges
         };
-        let membership = project(&runs, &by_source, &rendered, own);
+        let membership = project(&runs, &by_source, &edit_spans, &rendered, own);
         let extent = (matches!(node.kind, NodeKind::Heading | NodeKind::Section)
             || node.role == Some(PrimaryRole::Heading))
             && !node.extent.is_empty();
         let exact = if extent {
-            project(&runs, &by_source, &rendered, &node.extent)
+            project(&runs, &by_source, &edit_spans, &rendered, &node.extent)
         } else {
             membership.clone()
         };
@@ -230,6 +261,7 @@ fn by_source(runs: &[Run]) -> Vec<usize> {
 fn project(
     runs: &[Run],
     by_source: &[usize],
+    edit_spans: &[EditSpan],
     rendered: &ScalarText,
     source: &[ScalarRange],
 ) -> Vec<ScalarRange> {
@@ -254,6 +286,11 @@ fn project(
                     },
                     run.fragment,
                 ));
+            }
+        }
+        for es in edit_spans {
+            if es.source.start < range.end && range.start < es.source.end {
+                pieces.push((es.target.clone(), es.fragment));
             }
         }
     }
@@ -312,8 +349,21 @@ fn unit_text(
     };
     for (at, piece) in pieces.iter().enumerate() {
         if at > 0 {
-            text.push(' ');
-            length += 1;
+            let in_open_url = text.rfind('<').is_some_and(|lt| {
+                text[lt..].find('>').is_none() && {
+                    let low = text[lt + 1..].to_ascii_lowercase();
+                    low.starts_with("http")
+                        || low.starts_with("www.")
+                        || low.starts_with("doi.org")
+                        || low.starts_with("ftp://")
+                        || low.contains("://")
+                        || low.contains('/')
+                }
+            });
+            if !in_open_url {
+                text.push(' ');
+                length += 1;
+            }
         }
         let mut cursor = piece.start;
         for &(cut, ordinal) in cuts
@@ -369,7 +419,7 @@ pub(crate) fn authority_units(
         .iter()
         .enumerate()
         .flat_map(|(at, node)| {
-            project(runs, &by_source, &rendered, &node.calls)
+            project(runs, &by_source, &[], &rendered, &node.calls)
                 .into_iter()
                 .map(move |cut| (cut, at + 1))
         })
@@ -399,11 +449,7 @@ pub(crate) fn authority_units(
                 key: format!("body:{at}"),
                 kind: "body".to_owned(),
                 ordinal: at,
-                page_numbers: node
-                    .page_indexes
-                    .first()
-                    .map(|page| vec![page + 1])
-                    .unwrap_or_default(),
+                page_numbers: node.page_indexes.iter().map(|page| page + 1).collect(),
                 text,
                 footnote_refs,
                 source: Some(source_of(structure, node, mappings)),
@@ -420,7 +466,7 @@ pub(crate) fn authority_units(
         if text.is_empty() {
             text = label.to_owned();
         }
-        if number.is_none() && !label.is_empty() && text != label {
+        if number.is_none() && !label.is_empty() && text != label && !text.starts_with(label) {
             let prefix = utf16_len(label) + 1;
             text = format!("{label} {text}");
             for mapping in &mut mappings {

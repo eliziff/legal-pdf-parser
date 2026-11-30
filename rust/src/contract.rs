@@ -1,12 +1,10 @@
 //! A PDF's parse as a caller asks for it: one request, checked as it is read, that the parse reads as it stands.
 
-use crate::engine::parse_pdf;
+use crate::engine::{parse_pdf, parse_pdf_with_cache};
 use crate::RecognitionProgress;
 #[cfg(feature = "ocr")]
 use crate::OcrOptions;
-#[cfg(feature = "ppdoc")]
-use crate::PPDocOptions;
-use crate::Result;
+use crate::{ParseCache, Result};
 pub use legal_pdf_support::{PdfDocument, PdfSummary};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -32,6 +30,10 @@ pub struct PdfRequest {
     /// so physical page numbering stays authoritative.
     #[serde(default, rename = "pages", deserialize_with = "selected_pages")]
     pub ocr_pages: Option<Vec<usize>>,
+    /// Zero-based, sorted, the physical pages belonging to the requested article content window (`contentPages`, from 1).
+    /// Non-content pages are cleared before structure derivation while preserving physical page numbering.
+    #[serde(default, rename = "contentPages", deserialize_with = "selected_pages")]
+    pub content_pages: Option<Vec<usize>>,
     pub(crate) supplied_ocr: Option<crate::supplied_ocr::SuppliedOcr>,
     pub id: Option<String>,
     pub(crate) url: Option<String>,
@@ -41,26 +43,41 @@ pub struct PdfRequest {
     #[cfg(not(feature = "ocr"))]
     #[serde(default, rename = "ocr", deserialize_with = "unsupported")]
     _ocr: Option<()>,
-    #[cfg(feature = "ppdoc")]
-    #[serde(default, rename = "layout", deserialize_with = "layout")]
-    pub ppdoc: Option<PPDocOptions>,
-    #[cfg(not(feature = "ppdoc"))]
-    #[serde(default, rename = "layout", deserialize_with = "unsupported")]
-    _layout: Option<()>,
     /// What scores the structure stage's moves in place of tier 0: DOC, tier 1, read only in the modes its census
     /// promoted (`engine::DOC_PROMOTED`).
+    #[cfg(feature = "doc")]
     #[serde(default, rename = "structure", deserialize_with = "structure")]
     pub(crate) doc: Option<DocOptions>,
+    #[cfg(not(feature = "doc"))]
+    #[serde(default, rename = "structure", deserialize_with = "unsupported")]
+    _doc: Option<()>,
 }
 
 /// DOC as a request names it: its model pack (the stages `docparse.py export` writes) and the ONNX Runtime it runs in
 /// (else the one LEGALPDF_ONNX_RUNTIME names).
+#[cfg(feature = "doc")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocOptions {
     pub(crate) model_pack: PathBuf,
     #[allow(dead_code)]
     pub(crate) runtime: Option<PathBuf>,
+}
+
+#[cfg(not(feature = "doc"))]
+pub(crate) enum DocOptions {}
+
+impl PdfRequest {
+    pub(crate) fn doc_options(&self) -> Option<&DocOptions> {
+        #[cfg(feature = "doc")]
+        {
+            self.doc.as_ref()
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            None
+        }
+    }
 }
 
 fn sha256<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<String>, D::Error> {
@@ -101,21 +118,7 @@ fn ocr<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option
     Ok(Some(settings))
 }
 
-#[cfg(feature = "ppdoc")]
-fn layout<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<PPDocOptions>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(tag = "provider", deny_unknown_fields)]
-    enum Provider {
-        #[serde(rename = "ppdoc")]
-        Ppdoc {
-            #[serde(default)]
-            settings: PPDocOptions,
-        },
-    }
-    let Provider::Ppdoc { settings } = Provider::deserialize(deserializer)?;
-    Ok(Some(settings))
-}
-
+#[cfg(feature = "doc")]
 fn structure<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<DocOptions>, D::Error> {
     #[derive(Deserialize)]
     #[serde(tag = "provider", deny_unknown_fields)]
@@ -127,10 +130,21 @@ fn structure<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<
     Ok(Some(settings))
 }
 
-#[cfg(any(not(feature = "ocr"), not(feature = "ppdoc")))]
+#[cfg(any(not(feature = "ocr"), not(feature = "doc")))]
 fn unsupported<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<()>, D::Error> {
     serde::de::IgnoredAny::deserialize(deserializer)?;
     Err(D::Error::custom("this legalpdf binary was built without the provider the request names"))
+}
+
+/// Pure in-memory PDF parsing over an explicit `ParseCache` port (`NoopCache` for uncached WASI/tests).
+pub fn parse_pdf_in_memory(
+    bytes: &[u8],
+    request: &PdfRequest,
+    cache: &dyn ParseCache,
+    progress: RecognitionProgress<'_>,
+) -> Result<PdfDocument> {
+    parse_pdf_with_cache(Some(bytes), request, cache, progress, false)?
+        .ok_or_else(|| crate::Error::Message("in-memory PDF parse produced no document".to_owned()))
 }
 
 /// The PDF's document as `request` asks for it: read from its parse cache, or, given its bytes, parsed and cached

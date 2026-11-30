@@ -100,10 +100,13 @@ pub fn write_trace(
         residual: &decision.residual,
     };
     let path = folder.join(format!("{source_sha256}.trace.json.gz"));
+    #[cfg(feature = "fs-cache")]
     if let Err(error) = std::fs::create_dir_all(folder)
         .map_err(|e| e.to_string())
         .and_then(|()| legal_pdf_core::write_gzip_json(&path, &trace).map_err(|e| e.to_string()))
     {
         eprintln!("decision trace {}: {error}", path.display());
     }
+    #[cfg(not(feature = "fs-cache"))]
+    let _ = (&path, &trace);
 }

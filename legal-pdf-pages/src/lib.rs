@@ -173,6 +173,32 @@ fn observed(pages: &[PageEvidence], rowed: &[Vec<Row>]) -> Vec<Option<String>> {
 /// ("12", "- 12 -", "Page 12", "Page 2 of 30", "xiv"), the foot's before the head's; not a bare number beside a line of
 /// the page's prose (twenty letters or more, no running head's words: a law report's paragraph number in its margin),
 /// nor one opening a foot row that goes on in text (a note's). With the line printing it.
+fn is_isolated_beside_prose_or_note(row: &Row, k: usize, at_foot: bool) -> bool {
+    if isolated_number(&row.cells[k].text).is_none() {
+        return false;
+    }
+    let p = patterns();
+    let beside: String = row
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != k)
+        .map(|(_, other)| other.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let running = p.header_context.is_match(&beside)
+        || p.report_head.is_match(&beside)
+        || p.year.is_match(&beside)
+        || (beside.chars().filter(|c| c.is_alphabetic()).count() >= 10
+            && !beside.chars().any(char::is_lowercase));
+    let prose = beside.chars().filter(|c| c.is_alphabetic()).count() >= 20;
+    let note = at_foot
+        && row.cells[k + 1..]
+            .iter()
+            .any(|cell| cell.text.chars().any(char::is_alphabetic));
+    !running && (prose || note)
+}
+
 fn printed(page: &PageEvidence, rows: &[Row]) -> Option<(String, usize)> {
     static SHAPE: OnceLock<Regex> = OnceLock::new();
     let shape = SHAPE.get_or_init(|| {
@@ -182,16 +208,11 @@ fn printed(page: &PageEvidence, rows: &[Row]) -> Option<(String, usize)> {
     if height <= 0.0 {
         return None;
     }
-    let p = patterns();
     let foot = rows.last().filter(|row| row.whole.rect[1] > height * 0.86);
     let head = rows.first().filter(|row| row.whole.rect[3] < height * 0.14);
     for (row, at_foot) in foot.map(|row| (row, true)).into_iter().chain(head.map(|row| (row, false))) {
-        for (k, cell) in row.cells.iter().enumerate() {
-            let beside: String = row.cells.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, other)| other.text.as_str()).collect::<Vec<_>>().join(" ");
-            let running = p.header_context.is_match(&beside) || p.report_head.is_match(&beside);
-            let prose = beside.chars().filter(|c| c.is_alphabetic()).count() >= 20;
-            let note = at_foot && row.cells[k + 1..].iter().any(|cell| cell.text.chars().any(char::is_alphabetic));
-            if isolated_number(&cell.text).is_some() && !running && (prose || note) {
+        for (k, _) in row.cells.iter().enumerate() {
+            if is_isolated_beside_prose_or_note(row, k, at_foot) {
                 continue;
             }
             for (line, piece) in &row.pieces[k] {
@@ -217,7 +238,10 @@ fn printing_lines(bindings: &mut [PdfPageBinding], pages: &[PageEvidence], rowed
         let rect = page.lines[line].rect;
         ((rect[1] + rect[3]) / 2.0 / page.height.max(1.0), (rect[0] + rect[2]) / 2.0 / page.width.max(1.0))
     };
-    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() <= 0.03 && (a.1 - b.1).abs() <= 0.15;
+    let near = |a: (f64, f64), b: (f64, f64)| {
+        (a.0 - b.0).abs() <= 0.03
+            && ((a.1 - b.1).abs() <= 0.15 || (a.1 - (1.0 - b.1)).abs() <= 0.15)
+    };
     let mut places: Vec<(f64, f64)> = Vec::new();
     let mut printed: Vec<Vec<(f64, usize, bool)>> = vec![Vec::new(); bindings.len()];
     for (at, ((binding, page), read)) in bindings.iter_mut().zip(pages).zip(read).enumerate() {
@@ -271,7 +295,13 @@ fn printing(page: &PageEvidence, rows: &[Row], label: &str) -> Vec<(f64, usize, 
                     bare.eq_ignore_ascii_case(label) || compact(text).contains(&wanted)
                 }
             };
-            let (line, _) = row.pieces.iter().flatten().find(|(_, piece)| prints(&piece.text))?;
+            let (line, _) = row
+                .cells
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| !is_isolated_beside_prose_or_note(row, k, zone == Zone::Bottom))
+                .flat_map(|(k, _)| row.pieces[k].iter())
+                .find(|(_, piece)| prints(&piece.text))?;
             Some((y.min(1.0 - y), *line, at == 0 || at + 1 == rows.len()))
         })
         .collect()

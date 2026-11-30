@@ -25,6 +25,7 @@
 
 use crate::graph::write::{folio_field, write_structure};
 use legal_pdf_decide as decide;
+#[cfg(feature = "encoder")]
 use legal_pdf_doc as doc;
 use legal_pdf_evidence as evidence;
 use legal_pdf_fences as fences;
@@ -47,18 +48,25 @@ use model::{Runs, Slots};
 use notes::note_context::unmatched_reference_diagnostics;
 use text::text_index::PdfTextIndex;
 
+#[cfg(feature = "encoder")]
 pub use doc::{Doc, Entry, Keep};
+#[cfg(not(feature = "encoder"))]
+pub enum Doc {}
+#[cfg(not(feature = "encoder"))]
+pub type Keep<'a> = &'a ();
 use crate::model::machine::lines::LineTable;
 use crate::model::machine::machine::LineView;
 use std::path::Path;
 
-/// What a kept parse answers to: a change to what the structure stage reads of a document's pages (its output) bumps it,
-/// and every parse kept under the last one is read again. Never a fingerprint of the source: a change that reads the same
-/// (a speed fix, a timer, a rename) keeps every kept parse.
-pub const PARSE_VERSION: &str = "6";
+/// Versions only the structure-interpretation layer built on top of cached `pdf-inspector` base extractions.
+/// Bumping this re-interprets cached `.pack.gz` extractions into updated structure JSON without re-extracting PDFs;
+/// base PDF extraction is separately versioned by `EXTRACTION_CACHE_SCHEMA`. Never a fingerprint of the source:
+/// a change that reads the same (a speed fix, a timer, a rename) keeps every kept parse.
+pub const STRUCTURE_VERSION: &str = "27";
 
 /// The vocabulary DOC's dump is written in (its regions, its readers' roles, its rows), which the grader's fit targets
 /// are made in.
+#[cfg(feature = "encoder")]
 #[doc(hidden)]
 pub mod doc_vocabulary {
     pub use crate::doc::{region_boxes, resets, sections, DOC_KINDS, ROW, TABLE_COLS, UNMARKED_BODY};
@@ -66,6 +74,7 @@ pub mod doc_vocabulary {
     pub use crate::model::regions::{stream_of, HEADING, NOTE, NOTE_QUOTE};
 }
 /// The dump's arrays as safetensors (the grader reads the parser's and writes the targets with it).
+#[cfg(feature = "encoder")]
 #[doc(hidden)]
 pub use doc::tensors;
 pub use furniture::page_evidence;
@@ -123,6 +132,22 @@ pub fn derive(
     doc: Option<&Doc>,
     dump: Option<Keep<'_>>,
 ) -> Result<StructureOutput> {
+    derive_with_pdf(pages, separators, outline, identity, trace, doc, dump, None)
+}
+
+/// Like [`derive`], with raw PDF bytes supplied so optional table recognition (`slanet`) can
+/// render and recognize DOC `TABLE` crops on the pages that hold them.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_with_pdf(
+    pages: &mut [Page],
+    separators: &[Option<f64>],
+    outline: &[PdfOutlineEntry],
+    identity: StructureIdentity,
+    trace: Option<&std::path::Path>,
+    doc: Option<&Doc>,
+    dump: Option<Keep<'_>>,
+    pdf_bytes: Option<&[u8]>,
+) -> Result<StructureOutput> {
     let parsed = parse(pages, separators, outline, &identity)?;
     legal_pdf_core::profile::measure("derive.finish", || finish(
         pages,
@@ -131,11 +156,14 @@ pub fn derive(
         trace,
         doc,
         Reading::Here { dump },
+        pdf_bytes,
+        None,
     ))
 }
 
 /// Where `finish` has DOC's moves from: DOC reads the document there (its entry written to `dump` where given), or they
 /// were read already (`Given`, with other documents' by `resume_many`; none: tier 0's).
+#[cfg_attr(not(feature = "encoder"), allow(dead_code))]
 enum Reading<'a> {
     Here { dump: Option<Keep<'a>> },
     Given(Option<Vec<Move>>),
@@ -244,9 +272,16 @@ fn parse(
 /// pages and outline) finished together: DOC read over all of them at once (`doc::read_kept`, each from its entry's
 /// inputs), then each one's rest of the parse (`finish`). Each source's structure; a failure where its entry keeps no
 /// parse it can read.
+#[cfg(feature = "encoder")]
 #[allow(clippy::type_complexity)]
 pub fn resume_many(
-    entries: Vec<(String, Entry, Vec<Page>, Vec<PdfOutlineEntry>)>,
+    entries: Vec<(
+        String,
+        Entry,
+        Vec<Page>,
+        Vec<PdfOutlineEntry>,
+        Option<std::path::PathBuf>,
+    )>,
     doc: Option<&Doc>,
 ) -> Vec<Result<StructureOutput>> {
     #[allow(clippy::type_complexity)]
@@ -257,10 +292,11 @@ pub fn resume_many(
             Vec<PdfOutlineEntry>,
             Parsed,
             Option<doc::Inputs>,
+            Option<std::path::PathBuf>,
         )>,
     > = entries
         .into_iter()
-        .map(|(sha256, entry, mut pages, outline)| {
+        .map(|(sha256, entry, mut pages, outline, pdf_path)| {
             let bytes = entry
                 .bytes("parse")
                 .ok_or_else(|| Error::Message(format!("{sha256}: its entry keeps no parse")))?;
@@ -284,7 +320,7 @@ pub fn resume_many(
             let inputs = doc::Inputs::read(&entry.part("inputs"))
                 .map_err(|error| eprintln!("DOC {sha256}: {error}"))
                 .ok();
-            Ok((sha256, pages, outline, parsed, inputs))
+            Ok((sha256, pages, outline, parsed, inputs, pdf_path))
         })
         .collect();
     let mut moves = {
@@ -294,10 +330,11 @@ pub fn resume_many(
             Vec<PdfOutlineEntry>,
             Parsed,
             Option<doc::Inputs>,
+            Option<std::path::PathBuf>,
         )> = kept.iter().filter_map(|kept| kept.as_ref().ok()).collect();
         let views: Vec<Vec<LineView>> = present
             .iter()
-            .map(|(_, _, _, parsed, _)| {
+            .map(|(_, _, _, parsed, _, _)| {
                 LineView::all(&parsed.evidence, &parsed.fences, &parsed.table)
             })
             .collect();
@@ -312,7 +349,7 @@ pub fn resume_many(
         )> = present
             .iter()
             .zip(&views)
-            .map(|((sha256, pages, _, parsed, inputs), views)| {
+            .map(|((sha256, pages, _, parsed, inputs, _), views)| {
                 (
                     &pages[..],
                     &parsed.slots,
@@ -328,7 +365,7 @@ pub fn resume_many(
     };
     kept.into_iter()
         .map(|kept| {
-            let (sha256, mut pages, _, parsed, _) = kept?;
+            let (sha256, mut pages, _, parsed, _, pdf_path) = kept?;
             let identity = StructureIdentity {
                 source_sha256: sha256,
                 profile: None,
@@ -343,6 +380,8 @@ pub fn resume_many(
                 None,
                 doc,
                 Reading::Given(given),
+                None,
+                pdf_path.as_deref(),
             )
         })
         .collect()
@@ -352,6 +391,7 @@ pub fn resume_many(
 /// and the units the moves make, the pairer's notes laid over them, written as the structure graph the consumers read.
 /// `pages` as `parse` left them; `reading`, where DOC's moves come from (`Reading`).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "encoder"), allow(unused_variables, unused_mut))]
 fn finish(
     pages: &mut [Page],
     parsed: Parsed,
@@ -359,8 +399,10 @@ fn finish(
     trace: Option<&Path>,
     doc: Option<&Doc>,
     reading: Reading,
+    #[cfg_attr(not(feature = "slanet"), allow(unused_variables))] pdf_bytes: Option<&[u8]>,
+    #[cfg_attr(not(feature = "slanet"), allow(unused_variables))] pdf_path: Option<&Path>,
 ) -> Result<StructureOutput> {
-    // The parse as it stands, kept in its dump entry where DOC reads it here and a dump is named.
+    #[cfg(feature = "encoder")]
     let dump = match &reading {
         Reading::Here { dump: Some(keep) } => {
             legal_pdf_core::profile::tally("finish.pack", || rmp_serde::to_vec_named(&parsed))
@@ -389,6 +431,10 @@ fn finish(
     let views =
         legal_pdf_core::profile::tally("finish.views", || LineView::all(evidence, &fences, &table));
     // DOC's reading where it is given, read off the pages as they came, before this reading writes and orders them.
+    #[cfg(feature = "encoder")]
+    let is_oracle = matches!(reading, Reading::Given(_))
+        || std::env::var_os("LEGALPDF_DOC_ORACLE").is_some();
+    #[cfg(feature = "encoder")]
     let doc = match reading {
         Reading::Given(moves) => moves,
         Reading::Here { .. } => legal_pdf_core::profile::tally("finish.over_tier0", || {
@@ -406,6 +452,11 @@ fn finish(
             )
         }),
     };
+    #[cfg(not(feature = "encoder"))]
+    let (is_oracle, doc): (bool, Option<Vec<Move>>) = {
+        let _ = (&reading, doc, geometry);
+        (false, None)
+    };
     // A reader's moves (tier 1's, or its oracle's) are the parse's record of every line, a note's too: given the right
     // moves the parse is right, so nothing tier 0 read stands over them (its notes, its judgment paragraphs, its
     // quotations).
@@ -419,40 +470,83 @@ fn finish(
     {
         let slot = fences.order[k];
         let page_slot = slots.page(slot);
+        let is_anchored_folio = fences.folios[page_slot]
+            .as_ref()
+            .is_some_and(|(_, s)| *s == Some(slot));
+        let mut effective_region = read.region;
+        let mut preserve_record_role = false;
         if record.role == crate::model::Role::PageLabel && read.region != PAGE_LABEL {
-            if fences.folios[page_slot]
-                .as_ref()
-                .is_some_and(|(_, s)| *s == Some(slot))
-            {
+            let keep_anchored_folio = !is_oracle
+                && effective_region == crate::model::regions::FURNITURE
+                && fences.folios[page_slot].as_ref().is_some_and(|(lbl, s)| {
+                    *s == Some(slot) && {
+                        let tr = slots.line(pages, slot).text.trim();
+                        tr.strip_prefix(lbl.as_str()).is_some_and(|r| {
+                            r.chars().next().is_some_and(|c| c.is_whitespace() || c == '|')
+                        }) || tr.strip_suffix(lbl.as_str()).is_some_and(|l| {
+                            l.chars().next_back().is_some_and(|c| c.is_whitespace() || c == '|')
+                        })
+                    }
+                });
+            if is_anchored_folio && !keep_anchored_folio {
                 folio_edits.push((page_slot, None));
             }
-        } else if read.region == PAGE_LABEL && fences.folios[page_slot].is_none() {
+        } else if read.region == PAGE_LABEL && !is_anchored_folio {
             let text = slots.line(pages, slot).text.trim();
-            let label = folio_field(text)
+            let raw_label = folio_field(text)
                 .and_then(|((s, e), _)| {
                     ScalarText::new(text)
                         .slice_utf16(s..e)
                         .map(|t| t.trim().to_owned())
                 })
                 .unwrap_or_else(|| text.trim_matches(|c: char| !c.is_alphanumeric()).to_owned());
-            if !label.is_empty()
-                && label.chars().count() <= 12
-                && label.chars().any(|c| c.is_ascii_digit())
-            {
+            if is_oracle {
+                let chosen = if !raw_label.is_empty() { raw_label } else { text.to_owned() };
+                folio_edits.push((page_slot, Some((chosen, Some(slot)))));
+            } else if let Some(label) = extract_doc_folio_label(&raw_label) {
                 folio_edits.push((page_slot, Some((label, Some(slot)))));
+            } else if slots.line(pages, slot).bbox[1] <= pages[page_slot].height * 0.45 {
+                effective_region = crate::model::regions::FURNITURE;
+            } else {
+                preserve_record_role = true;
             }
         }
         *record = Move {
-            role: role_of_region(read.region, record.role),
+            role: if preserve_record_role {
+                record.role
+            } else {
+                role_of_region(effective_region, record.role)
+            },
             rule: record.rule,
             joined: !read.opens && read.resumes.is_some(),
             unit: record.unit,
             member: record.member.take(),
             within: std::mem::take(&mut record.within),
+            region: if preserve_record_role {
+                record.region
+            } else {
+                effective_region
+            },
             ..read.clone()
         };
     }
     diagnostics.append(&mut notes.diagnostics);
+    #[cfg(feature = "slanet")]
+    if given {
+        if let Some(bytes) = pdf_bytes {
+            refine_tables_with_slanet(pages, slots, &fences, &mut decision.moves, bytes);
+        } else if let Some(path) = pdf_path {
+            if decision
+                .moves
+                .iter()
+                .any(|m| m.region == crate::model::regions::TABLE)
+            {
+                if let Ok(bytes) = std::fs::read(path) {
+                    refine_tables_with_slanet(pages, slots, &fences, &mut decision.moves, &bytes);
+                }
+            }
+        }
+    }
     if let Some(folder) = trace {
         write_trace(
             folder,
@@ -518,7 +612,15 @@ fn finish(
     // The notes: a reader's are its moves' own (each the unit its move opens, answering the marks it names); tier 0's
     // are the pairer's over its note lines.
     let notes = if given {
-        graph::write::moved_notes(pages, slots, evidence, &fences, &decision.moves, &index)
+        graph::write::moved_notes(
+            pages,
+            slots,
+            evidence,
+            &fences,
+            &decision.moves,
+            &index,
+            is_oracle,
+        )
     } else {
         let citations = legal_pdf_core::profile::tally("finish.citations", || {
             graph::citation_spans(pages, slots, evidence)
@@ -623,7 +725,7 @@ fn finish(
     }));
     let mut structure = legal_pdf_core::profile::tally("finish.write_structure", || write_structure(
         pages, slots, evidence, &fences, runs, &decision, &views, &index, &decided, notes, identity,
-        &written, given,
+        &written, given, is_oracle,
     ))?;
     let runs = legal_pdf_core::profile::tally("finish.render", || rendered::render(pages, &mut structure))?;
     let units = legal_pdf_core::profile::tally("finish.authority_units", || rendered::authority_units(&structure, &runs));
@@ -638,5 +740,130 @@ fn finish(
         diagnostics,
         structure_graph: structure,
     })
+}
+
+fn is_roman_folio(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 8
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'i' | b'v' | b'x' | b'l' | b'c' | b'd' | b'm' | b'I' | b'V' | b'X' | b'L' | b'C'
+                    | b'D' | b'M'
+            )
+        })
+}
+
+fn extract_doc_folio_label(raw: &str) -> Option<String> {
+    let clean = raw.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '-' | ' '));
+    let label = if clean.is_empty() { raw.trim() } else { clean };
+    let low = label.to_ascii_lowercase();
+    let has_page_kw = low
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "page" | "pg" | "folio" | "p"));
+    let max_chars = if has_page_kw { 28 } else { 16 };
+    if label.is_empty() || label.chars().count() > max_chars {
+        return None;
+    }
+    let has_digit_or_roman = label.chars().any(|c| c.is_ascii_digit()) || is_roman_folio(label);
+    let has_bullet = label
+        .chars()
+        .any(|c| matches!(c, '*' | '\u{2020}' | '\u{2021}' | '\u{2022}' | '\u{25A0}'));
+    if !has_digit_or_roman || has_bullet {
+        return None;
+    }
+    let word_count = label.split_whitespace().count();
+    let ok = if has_page_kw {
+        word_count <= 5
+    } else {
+        !label.contains(':') && word_count <= 2
+    };
+    ok.then(|| label.to_owned())
+}
+
+#[cfg(feature = "slanet")]
+fn resolve_slanet_paths() -> Option<(std::path::PathBuf, Option<std::path::PathBuf>)> {
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    let doc_dir = std::env::var_os("LEGALPDF_DOC").map(std::path::PathBuf::from);
+    let model = std::env::var_os("LEGALPDF_SLANET_MODEL")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| doc_dir.as_ref().map(|d| d.join("slanet-plus.onnx")).filter(|p| p.is_file()))
+        .or_else(|| doc_dir.as_ref().and_then(|d| d.parent()).map(|p| p.join("table/slanet-plus.onnx")).filter(|p| p.is_file()))
+        .or_else(|| manifest_root.map(|r| r.join("runtime/table/slanet-plus.onnx")).filter(|p| p.is_file()))?;
+    let dll = std::env::var_os("LEGALPDF_ORT_DLL")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| doc_dir.as_ref().map(|d| d.join("onnxruntime.dll")).filter(|p| p.is_file()))
+        .or_else(|| doc_dir.as_ref().and_then(|d| d.parent()).map(|p| p.join("onnxruntime.dll")).filter(|p| p.is_file()))
+        .or_else(|| manifest_root.map(|r| r.join("runtime/onnxruntime.dll")).filter(|p| p.is_file()));
+    Some((model, dll))
+}
+
+#[cfg(feature = "slanet")]
+fn slanet_recognizer() -> Option<&'static std::sync::Mutex<Option<legal_pdf_tables::slanet::SlanetTableRecognizer>>> {
+    use std::sync::{Mutex, OnceLock};
+    static REC: OnceLock<Option<Mutex<Option<legal_pdf_tables::slanet::SlanetTableRecognizer>>>> = OnceLock::new();
+    REC.get_or_init(|| {
+        let (model, dll) = resolve_slanet_paths()?;
+        if let Some(dll_path) = dll {
+            let _ = legal_pdf_tables::slanet::init_runtime(&dll_path);
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        legal_pdf_tables::slanet::SlanetTableRecognizer::load(&model, threads)
+            .ok()
+            .map(|r| Mutex::new(Some(r)))
+    })
+    .as_ref()
+}
+
+/// Refine DOC `TABLE` regions with `SLANet_plus` cell recognition on pages containing tables (`0 ms` otherwise).
+#[cfg(feature = "slanet")]
+fn refine_tables_with_slanet(
+    pages: &[Page],
+    slots: &Slots,
+    fences: &Fences,
+    moves: &mut [Move],
+    pdf_bytes: &[u8],
+) {
+    if !moves.iter().any(|m| m.region == crate::model::regions::TABLE) {
+        return;
+    }
+    let clusters = legal_pdf_tables::slanet::collect_page_table_clusters(pages, slots, fences, moves);
+    if clusters.is_empty() {
+        return;
+    }
+    let Some(lock) = slanet_recognizer() else {
+        return;
+    };
+    let Ok(pdf) = legal_pdf_core::render::open_pdf(pdf_bytes) else {
+        return;
+    };
+    let renderer = legal_pdf_core::render::PageRenderer::new(&pdf, 144.0);
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    let Some(rec) = guard.as_mut() else {
+        return;
+    };
+    for (pg, crop_bbox_pt, ks) in clusters {
+        let Some(page) = pages.get(pg) else { continue };
+        let Ok(table) = legal_pdf_tables::slanet::recognize_page_table(rec, &renderer, page, crop_bbox_pt) else {
+            continue;
+        };
+        if table.rows.len() < 2 || table.xs.len() < 3 {
+            continue;
+        }
+        let by_line = legal_pdf_tables::slanet::table_to_line_cells(page, &table);
+        if by_line.is_empty() {
+            continue;
+        }
+        for k in ks {
+            let line_id = &slots.line(pages, fences.order[k]).id;
+            if let Some(spans) = by_line.get(line_id) {
+                moves[k].cells = Some(spans.clone());
+            }
+        }
+    }
 }
 

@@ -552,15 +552,47 @@ pub fn heading_levels(
                 .max_by_key(|&&(_, offset, count)| (count, std::cmp::Reverse(offset.abs())))
                 .map(|&(_, offset, _)| offset.max(0) as usize)
         };
+        let is_top_level_heading = |s: &str| -> bool {
+            let core = s
+                .trim()
+                .trim_end_matches(['.', ':'])
+                .trim()
+                .to_ascii_lowercase();
+            matches!(
+                core.as_str(),
+                "abstract"
+                    | "résumé"
+                    | "resumé"
+                    | "resume"
+                    | "introduction"
+                    | "conclusion"
+                    | "conclusions"
+                    | "bibliography"
+                    | "references"
+                    | "références"
+                    | "appendix"
+                    | "appendices"
+                    | "annexe"
+                    | "annexes"
+                    | "table of contents"
+                    | "table des matières"
+                    | "table des matieres"
+                    | "contents"
+                    | "sommaire"
+                    | "summary"
+            )
+        };
         // The level the current run of the ladder hangs from, where nothing in it was anchored.
         let (mut base, mut run) = (0, 0);
-        let (mut prior_level, mut prior_read, mut prior_numbered): (
+        let (mut prior_level, mut prior_read, mut prior_numbered, mut prior_peer): (
             Option<usize>,
             Option<usize>,
             bool,
-        ) = (None, None, false);
+            bool,
+        ) = (None, None, false, false);
         for (k, unit) in units.iter().enumerate() {
             let (rung, read) = (ladder[k], reads[k]);
+            let canonical_top = rung.is_none() && is_top_level_heading(&texts[k]);
             if let Some((_, true)) = rung {
                 run += 1;
                 // An attachment stands at the top whatever heads the part before it.
@@ -569,7 +601,7 @@ pub fn heading_levels(
                         .iter()
                         .any(|word| reading.family.starts_with(&format!("{word}:")))
                 });
-                base = if prior_numbered || attachment {
+                base = if prior_numbered || prior_peer || attachment {
                     0
                 } else {
                     prior_level.unwrap_or(0)
@@ -577,10 +609,12 @@ pub fn heading_levels(
             }
             let level = if placed(unit) {
                 read
-            } else if let Some(level) = tagged(unit) {
-                level
             } else if let Some((depth, _)) = rung {
                 offset_of(run).unwrap_or(base) + depth
+            } else if let Some(level) = tagged(unit) {
+                if canonical_top { 1 } else { level }
+            } else if canonical_top {
+                1
             } else {
                 match (prior_level, prior_read) {
                     (Some(level), Some(before)) => (level + read).saturating_sub(before).max(1),
@@ -591,7 +625,8 @@ pub fn heading_levels(
                 decision.moves[decision.place[slot.index()] as usize].level =
                     level.min(usize::from(u8::MAX)) as u8;
             }
-            (prior_level, prior_read, prior_numbered) = (Some(level), Some(read), rung.is_some());
+            (prior_level, prior_read, prior_numbered, prior_peer) =
+                (Some(level), Some(read), rung.is_some(), canonical_top);
         }
     }
 }

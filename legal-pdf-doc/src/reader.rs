@@ -26,7 +26,9 @@
 //! A line's text is the text model's reading of it as Model2Vec reads one: its tokens (no special ones, the
 //! unknown token left out) averaged and scaled to unit length.
 
+#[cfg(feature = "encoder")]
 use crate::model::machine::lines::SHAPE;
+#[cfg(feature = "encoder")]
 use crate::model::machine::lines::T0;
 use crate::model::machine::lines::marker_family;
 use crate::model::machine::lines::WIDTH;
@@ -120,6 +122,7 @@ impl Regions {
 
     /// Each region's role its lines' summed type probabilities' likeliest (`type_probs`, 17 a line), not their argmaxes'
     /// plurality (LEGALPDF_DOC_DECODE `vote`); the regions read again (those of a role).
+    #[cfg(feature = "encoder")]
     fn vote(&mut self, type_probs: &[f32]) {
         for (members, role) in self.lines.iter().zip(self.roles.iter_mut()) {
             let mut sums = [0f32; 17];
@@ -162,6 +165,488 @@ fn find(group: &mut [usize], k: usize) -> usize {
         at = std::mem::replace(&mut group[at], root);
     }
     root
+}
+
+#[cfg(feature = "encoder")]
+fn roman_folio_value(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 10 {
+        return None;
+    }
+    let val_of = |b: u8| -> Option<i32> {
+        match b.to_ascii_lowercase() {
+            b'i' => Some(1),
+            b'v' => Some(5),
+            b'x' => Some(10),
+            b'l' => Some(50),
+            b'c' => Some(100),
+            b'd' => Some(500),
+            b'm' => Some(1000),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut total = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let cur = val_of(bytes[i])?;
+        if let Some(&nb) = bytes.get(i + 1) {
+            let nxt = val_of(nb)?;
+            if cur < nxt {
+                if !matches!((cur, nxt), (1, 5) | (1, 10) | (10, 50) | (10, 100) | (100, 500) | (100, 1000)) {
+                    return None;
+                }
+                total += nxt - cur;
+                i += 2;
+                continue;
+            }
+        }
+        total += cur;
+        i += 1;
+    }
+    (1..=400).contains(&total).then_some(total)
+}
+
+/// Parse a candidate page-label string into `(family, ordinal, has_explicit_kw)`:
+/// family 1 = Arabic page number, 2 = Roman numeral, 3 = prefixed section folio (`A-4`).
+#[cfg(feature = "encoder")]
+fn parse_folio_candidate(raw: &str) -> Option<(u8, i32, bool)> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().count() > 40 || t.contains("...") {
+        return None;
+    }
+    if !t.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    let has_page_kw = low
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "page" | "folio" | "pg"))
+        || low.starts_with("p.")
+        || low.starts_with("p ");
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if !has_page_kw && !t.chars().any(|c| c.is_ascii_digit()) && (words.len() >= 4 || t.chars().count() >= 35) {
+        return None;
+    }
+    let parse_token = |tok: &str| -> Option<(u8, i32)> {
+        let c = tok.trim_matches(|ch: char| {
+            matches!(ch, '[' | ']' | '(' | ')' | '-' | '\u{2013}' | '\u{2014}' | '.' | ',' | ':' | ';')
+        });
+        if c.is_empty() || c.contains('/') || c.contains('$') {
+            return None;
+        }
+        if c.len() <= 4 && c.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(v) = c.parse::<i32>() {
+                if (1..=9999).contains(&v) {
+                    return Some((1, v));
+                }
+            }
+        }
+        if let Some(v) = roman_folio_value(c) {
+            return Some((2, v));
+        }
+        if let Some((pref, suf)) = c.rsplit_once('-') {
+            if !pref.is_empty()
+                && pref.len() <= 6
+                && pref.chars().all(|ch| ch.is_alphanumeric() || ch == '.')
+                && !suf.is_empty()
+                && suf.len() <= 4
+                && suf.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(v) = suf.parse::<i32>() {
+                    if (1..=999).contains(&v) {
+                        return Some((3, v));
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    if words.len() == 1 {
+        if let Some((pref, suf)) = words[0].split_once(':') {
+            let p_low = pref.trim().to_ascii_lowercase();
+            if matches!(p_low.as_str(), "page" | "pg" | "folio" | "p") {
+                if let Some((f, v)) = parse_token(suf) {
+                    return Some((f, v, true));
+                }
+            }
+        }
+        let explicit_dash = words[0].starts_with(['-', '\u{2013}', '[']) && words[0].ends_with(['-', '\u{2013}', ']']);
+        return parse_token(words[0]).map(|(f, v)| (f, v, explicit_dash));
+    }
+    if has_page_kw && words.len() <= 6 {
+        for (idx, w) in words.iter().enumerate() {
+            let lw = w.trim_matches(|ch: char| !ch.is_alphanumeric()).to_ascii_lowercase();
+            if matches!(lw.as_str(), "page" | "pg" | "folio" | "p") {
+                for next_w in &words[idx + 1..] {
+                    if next_w.chars().all(|c| !c.is_alphanumeric()) {
+                        continue;
+                    }
+                    if let Some((f, v)) = parse_token(next_w) {
+                        return Some((f, v, true));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(first_p) = parse_token(words[0]) {
+            if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("of")) {
+                return Some((first_p.0, first_p.1, true));
+            }
+        }
+    }
+    // Dashed / bracketed spaced forms like "- 5 -", "[ 12 ]", "5 of 20"
+    let stripped = t.trim_matches(|ch: char| {
+        matches!(ch, '[' | ']' | '(' | ')' | '-' | '\u{2013}' | '\u{2014}' | ' ')
+    });
+    if !stripped.contains(' ') {
+        if let Some((f, v)) = parse_token(stripped) {
+            return Some((f, v, true));
+        }
+    }
+    if words.len() == 3 && words[1].eq_ignore_ascii_case("of") {
+        if let Some((f, v)) = parse_token(words[0]) {
+            if parse_token(words[2]).is_some() {
+                return Some((f, v, true));
+            }
+        }
+    }
+    None
+}
+
+/// Extract UTF-16 `(start, end)` speaker-turn prefix spans when `detect.speaker` flags a line.
+/// Falls back beyond `rules::layout::speaker_labels` to quoted/dashed transcript forms
+/// (`“ Q.`, `“ Mr. Travis—`), honorific+name+period openings (`Mr. Blank.`, `Dr. C.`), bare `Q`/`A`,
+/// and colon prefixes.
+#[cfg(feature = "encoder")]
+fn extract_speaker_spans(text: &str) -> Vec<(u32, u32)> {
+    let to_u16 = |b: usize| text[..b.min(text.len())].encode_utf16().count() as u32;
+    let base = crate::rules::layout::speaker_labels(text);
+    if !base.is_empty() {
+        return base.into_iter().map(|(s, e)| (to_u16(s), to_u16(e))).collect();
+    }
+    let lead_trimmed = text.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '\u{201C}' | '\u{2018}' | '\u{00AB}')
+    });
+    if lead_trimmed.is_empty() {
+        return Vec::new();
+    }
+    let start = text.len() - lead_trimmed.len();
+    let rest = &text[start..];
+
+    // 1. Bare "Q" / "A" or "Q." / "A." (optionally after opening quotes)
+    if let Some(first) = rest.chars().next() {
+        if matches!(first, 'Q' | 'A') {
+            let after_letter = &rest[first.len_utf8()..];
+            let end_offset = if after_letter.starts_with('.') {
+                first.len_utf8() + 1
+            } else {
+                first.len_utf8()
+            };
+            let tail = &rest[end_offset..];
+            if tail.is_empty() || tail.chars().next().is_some_and(char::is_whitespace) {
+                return vec![(to_u16(start), to_u16(start + end_offset))];
+            }
+        }
+    }
+
+    // 2. Speaker before em-dash / en-dash (e.g. "Mr. Travis—I object", "The Commissioner—...")
+    if let Some(dash_idx) = rest.find(['\u{2014}', '\u{2013}']) {
+        let colon_before = rest[..dash_idx].contains(':');
+        let dash_ch = rest[dash_idx..].chars().next().unwrap_or('\u{2014}');
+        if !colon_before && rest[..dash_idx].encode_utf16().count() <= 45 {
+            let end_byte = start + dash_idx + dash_ch.len_utf8();
+            if !rest[..dash_idx].trim().is_empty() {
+                return vec![(to_u16(start), to_u16(end_byte))];
+            }
+        }
+    }
+
+    // 3. Honorific or role prefix ending at '.' ("Mr. Blank.", "Dr. C.", "The Court.")
+    let low = rest.to_ascii_lowercase();
+    let role_prefixes = [
+        "mr. ", "mrs. ", "ms. ", "dr. ", "hon. ", "prof. ", "me ",
+        "justice ", "judge ", "counsel ", "witness ", "clerk ",
+        "chairman ", "commissioner ", "the court.", "la cour.",
+    ];
+    if role_prefixes.iter().any(|p| low.starts_with(p)) {
+        let search_from = rest.find(' ').map_or(0, |sp| sp + 1);
+        if let Some(rel_dot) = rest[search_from..].find('.') {
+            let dot_end = search_from + rel_dot + 1;
+            let after_dot = &rest[dot_end..];
+            if dot_end <= 48
+                && rest[..dot_end].encode_utf16().count() <= 35
+                && (after_dot.is_empty() || after_dot.chars().next().is_some_and(char::is_whitespace))
+            {
+                return vec![(to_u16(start), to_u16(start + dot_end))];
+            }
+        }
+    }
+
+    // 4. Generic speaker label before ':' within 45 UTF-16 code units
+    if let Some(colon) = rest.find(':') {
+        let up_to_colon = &rest[..=colon];
+        if !up_to_colon[..colon].trim().is_empty() && up_to_colon.encode_utf16().count() <= 45 {
+            return vec![(to_u16(start), to_u16(start + colon + 1))];
+        }
+    }
+
+    Vec::new()
+}
+
+/// Global cross-page Viterbi decoder for `PAGE_LABEL` across pages `0..P-1`, enforcing folio
+/// progression, consistent or duplex-mirrored margin geometry, document boundary resets, and
+/// constant calendar-year suppression.
+#[cfg(feature = "encoder")]
+fn decode_page_labels_viterbi(
+    regions: &mut Regions,
+    pages: &[usize],
+    boxes: &[f32],
+    type_probs: &[f32],
+    texts: &[&str],
+    starts: &[bool],
+) {
+    let num_pages = pages.iter().copied().max().map_or(0, |p| p + 1);
+    if num_pages == 0 || regions.read.is_empty() {
+        return;
+    }
+    let page_idx = usize::from(PAGE_LABEL);
+    let mut year_pages: HashMap<String, HashSet<usize>> = HashMap::new();
+    for &r_idx in &regions.read {
+        if regions.lines[r_idx].len() != 1 {
+            continue;
+        }
+        let k = regions.lines[r_idx][0];
+        let t = texts[k].trim();
+        if t.len() == 4
+            && t.bytes().all(|b| b.is_ascii_digit())
+            && t.parse::<u32>().is_ok_and(|y| (1900..=2100).contains(&y))
+        {
+            year_pages.entry(t.to_owned()).or_default().insert(pages[k]);
+        }
+    }
+    let mut doc_reset = vec![false; num_pages];
+    for (k, &s) in starts.iter().enumerate() {
+        if s && pages.get(k).is_some_and(|&p| p < num_pages) {
+            doc_reset[pages[k]] = true;
+        }
+    }
+
+    #[derive(Clone)]
+    struct Cand {
+        r_idx: usize,
+        p_pl: f32,
+        parsed: Option<(u8, i32, bool)>,
+        cx: f32,
+        cy: f32,
+        in_edge_band: bool,
+    }
+
+    let mut page_cands: Vec<Vec<Cand>> = vec![Vec::new(); num_pages];
+    let mut existing_pl_regions: Vec<usize> = Vec::new();
+    for &r_idx in &regions.read {
+        if regions.roles[r_idx] == PAGE_LABEL {
+            existing_pl_regions.push(r_idx);
+        }
+        if regions.lines[r_idx].len() != 1 {
+            continue;
+        }
+        let k = regions.lines[r_idx][0];
+        let pg = pages[k];
+        if pg >= num_pages || type_probs.len() < (k + 1) * 17 || boxes.len() < (k + 1) * 4 {
+            continue;
+        }
+        let t = texts[k].trim();
+        let is_const_year = t.len() == 4
+            && t.bytes().all(|b| b.is_ascii_digit())
+            && year_pages.get(t).is_some_and(|s| s.len() >= 3);
+        let parsed = parse_folio_candidate(t);
+        if is_const_year {
+            continue;
+        }
+        if regions.roles[r_idx] == PAGE_LABEL && parsed.is_none() {
+            if !t.chars().any(|c| c.is_alphanumeric())
+                || (!t.chars().any(|c| c.is_ascii_digit())
+                    && (t.split_whitespace().count() >= 4 || t.chars().count() >= 35))
+            {
+                continue;
+            }
+        }
+        let p_pl = type_probs[k * 17 + page_idx];
+        let (x0, y0, x1, y1) = (boxes[k * 4], boxes[k * 4 + 1], boxes[k * 4 + 2], boxes[k * 4 + 3]);
+        let in_edge_band = y0 <= 0.18 || y1 >= 0.82;
+        let accept = p_pl >= 0.015
+            || regions.roles[r_idx] == PAGE_LABEL
+            || (in_edge_band && parsed.is_some() && p_pl >= 0.002);
+        if accept {
+            page_cands[pg].push(Cand {
+                r_idx,
+                p_pl,
+                parsed,
+                cx: 0.5 * (x0 + x1),
+                cy: 0.5 * (y0 + y1),
+                in_edge_band,
+            });
+        }
+    }
+
+    // States for page p: state 0 = None, states 1..=page_cands[p].len() = Cand index + 1.
+    let mut unary_none = vec![0.0f32; num_pages];
+    let mut unary_cand: Vec<Vec<f32>> = vec![Vec::new(); num_pages];
+    for p in 0..num_pages {
+        let max_p = page_cands[p].iter().map(|c| c.p_pl).fold(0.0f32, f32::max);
+        unary_none[p] = (1.0f32 - max_p).clamp(1e-5, 1.0 - 1e-5).ln();
+        unary_cand[p] = page_cands[p]
+            .iter()
+            .map(|c| {
+                let mut u = c.p_pl.clamp(1e-5, 1.0 - 1e-5).ln();
+                if c.in_edge_band && c.parsed.is_some() {
+                    u += 0.8;
+                    if c.parsed.is_some_and(|(_, _, kw)| kw) {
+                        u += 1.4;
+                    }
+                }
+                u
+            })
+            .collect();
+    }
+
+    let trans_score = |a: &Cand, b: &Cand, page_delta: i32| -> f32 {
+        let same_y = (a.cy - b.cy).abs() <= 0.045;
+        let same_or_mirrored_x =
+            (a.cx - b.cx).abs() <= 0.09 || (a.cx - (1.0 - b.cx)).abs() <= 0.09;
+        let same_band = same_y && same_or_mirrored_x;
+        match (a.parsed, b.parsed) {
+            (Some((fa, va, _)), Some((fb, vb, _))) if fa == fb => {
+                if vb - va == page_delta {
+                    if same_band { 3.2 } else { 1.4 }
+                } else if vb > va && vb - va <= page_delta + 4 {
+                    if same_band { 1.2 } else { 0.2 }
+                } else {
+                    -1.8
+                }
+            }
+            (Some((2, _, _)), Some((1, 1, _))) if page_delta == 1 && same_band => 1.5,
+            (Some(_), Some(_)) if same_band => 0.5,
+            _ => {
+                if same_band { 0.2 } else { -1.8 }
+            }
+        }
+    };
+
+    // dp[p][s], back[p][s] = Some((prev_page, prev_state))
+    let mut dp: Vec<Vec<f32>> = (0..num_pages)
+        .map(|p| vec![f32::NEG_INFINITY; 1 + page_cands[p].len()])
+        .collect();
+    let mut back: Vec<Vec<Option<(usize, usize)>>> = (0..num_pages)
+        .map(|p| vec![None; 1 + page_cands[p].len()])
+        .collect();
+
+    for p in 0..num_pages {
+        let start_fresh = p == 0 || doc_reset[p];
+        if start_fresh {
+            dp[p][0] = unary_none[p];
+            for (ci, &u) in unary_cand[p].iter().enumerate() {
+                dp[p][1 + ci] = u;
+            }
+            continue;
+        }
+        // State 0 (None): best predecessor from p - 1
+        let mut best_none = (0usize, dp[p - 1][0]);
+        for s in 1..dp[p - 1].len() {
+            if dp[p - 1][s] > best_none.1 {
+                best_none = (s, dp[p - 1][s]);
+            }
+        }
+        dp[p][0] = best_none.1 + unary_none[p];
+        back[p][0] = Some((p - 1, best_none.0));
+
+        // States 1..=C (Candidate lines)
+        for (ci, cand) in page_cands[p].iter().enumerate() {
+            let mut best_sc = dp[p - 1][0] + unary_cand[p][ci];
+            let mut best_prev = (p - 1, 0usize);
+            let mut skip_none = 0.0f32;
+            let max_back = p.min(3);
+            for d in 1..=max_back {
+                let prev_p = p - d;
+                if d > 1 {
+                    skip_none += unary_none[prev_p + 1];
+                }
+                for (pci, pcand) in page_cands[prev_p].iter().enumerate() {
+                    let cand_sc = dp[prev_p][1 + pci]
+                        + skip_none
+                        + trans_score(pcand, cand, d as i32)
+                        + unary_cand[p][ci];
+                    if cand_sc > best_sc {
+                        best_sc = cand_sc;
+                        best_prev = (prev_p, 1 + pci);
+                    }
+                }
+                if doc_reset[prev_p] {
+                    break;
+                }
+            }
+            dp[p][1 + ci] = best_sc;
+            back[p][1 + ci] = Some(best_prev);
+        }
+    }
+
+    let mut seg_ends: Vec<usize> = (1..num_pages).filter(|&p| doc_reset[p]).map(|p| p - 1).collect();
+    seg_ends.push(num_pages - 1);
+    let mut chosen_regions: HashSet<usize> = HashSet::new();
+    for end_p in seg_ends {
+        let mut cur_s = (0..dp[end_p].len())
+            .max_by(|&a, &b| dp[end_p][a].total_cmp(&dp[end_p][b]))
+            .unwrap_or(0);
+        let mut cur_p = Some(end_p);
+        while let Some(p) = cur_p {
+            if cur_s > 0 {
+                chosen_regions.insert(page_cands[p][cur_s - 1].r_idx);
+            }
+            if let Some((pp, ps)) = back[p][cur_s] {
+                cur_p = Some(pp);
+                cur_s = ps;
+            } else {
+                cur_p = None;
+            }
+        }
+    }
+
+    for r_idx in existing_pl_regions {
+        if !chosen_regions.contains(&r_idx) {
+            if let Some(&k) = regions.lines[r_idx].first() {
+                if regions.lines[r_idx].len() == 1 {
+                    let t = texts[k].trim();
+                    let is_const_year = t.len() == 4
+                        && t.bytes().all(|b| b.is_ascii_digit())
+                        && year_pages.get(t).is_some_and(|s| s.len() >= 3);
+                    let is_punct = !t.chars().any(|c| c.is_alphanumeric());
+                    let is_long_prose = !t.chars().any(|c| c.is_ascii_digit())
+                        && (t.split_whitespace().count() >= 4 || t.chars().count() >= 35);
+                    let p_pl = type_probs.get(k * 17 + page_idx).copied().unwrap_or(0.0);
+                    if !is_const_year && !is_punct && !is_long_prose && p_pl >= 0.45 {
+                        continue;
+                    }
+                }
+            }
+            let fallback = regions.lines[r_idx]
+                .first()
+                .and_then(|&k| type_probs.get(k * 17..(k + 1) * 17))
+                .and_then(|row| {
+                    (1..17usize)
+                        .filter(|&r| r != page_idx)
+                        .max_by(|&a, &b| row[a].total_cmp(&row[b]))
+                        .filter(|&best| row[best] >= 0.15)
+                        .map(|best| best as u8)
+                })
+                .unwrap_or(FURNITURE);
+            regions.roles[r_idx] = fallback;
+        }
+    }
+    for r_idx in chosen_regions {
+        regions.roles[r_idx] = PAGE_LABEL;
+    }
 }
 
 /// Each line's marker from the line table: its numbering's family (its count and wrap, 0 for none), value (-1 for none)
@@ -306,14 +791,86 @@ fn clamp_mid_page_notes(
                 && trimmed.bytes().all(|b| b.is_ascii_digit())
                 && width < 0.08
             {
-                lines.roles[k] = text_idx * 2 + (lines.roles[k] % 2);
-                if type_probs.len() >= (k + 1) * 17 {
-                    let base = k * 17;
-                    type_probs[base + text_idx] += type_probs[base + table_idx];
-                    type_probs[base + table_idx] = 0.0;
+                let pg = pages[k];
+                let cy = 0.5 * (boxes[k * 4 + 1] + boxes[k * 4 + 3]);
+                let in_table_context = (k > 0
+                    && pages[k - 1] == pg
+                    && (lines.roles[k - 1] / 2) as u8 == TABLE)
+                    || (k + 1 < n
+                        && pages[k + 1] == pg
+                        && (lines.roles[k + 1] / 2) as u8 == TABLE)
+                    || (k.saturating_sub(4)..=(k + 4).min(n - 1)).any(|j| {
+                        j != k
+                            && pages[j] == pg
+                            && (lines.roles[j] / 2) as u8 == TABLE
+                            && (0.5 * (boxes[j * 4 + 1] + boxes[j * 4 + 3]) - cy).abs() < 0.06
+                    });
+                if !in_table_context {
+                    lines.roles[k] = text_idx * 2 + (lines.roles[k] % 2);
+                    if type_probs.len() >= (k + 1) * 17 {
+                        let base = k * 17;
+                        type_probs[base + text_idx] += type_probs[base + table_idx];
+                        type_probs[base + table_idx] = 0.0;
+                    }
                 }
             }
             continue;
+        }
+        // Bridge 1-3 short non-furniture/non-note lines tightly bracketed between two same-page
+        // TABLE lines so wrapped cells, short numeric cells, or table subheaders don't shatter one table.
+        if k > 0
+            && (lines.roles[k - 1] / 2) as u8 == TABLE
+            && pages[k - 1] == pages[k]
+        {
+            let pg = pages[k];
+            let mut gap_end = k;
+            while gap_end < n
+                && gap_end - k < 3
+                && pages[gap_end] == pg
+            {
+                let gr = (lines.roles[gap_end] / 2) as u8;
+                if gr == TABLE {
+                    break;
+                }
+                let is_table_caption = gr == HEADING && {
+                    let low = texts[gap_end].trim_start().to_ascii_lowercase();
+                    low.starts_with("table ") || low.starts_with("tableau ")
+                };
+                if !matches!(gr, TEXT | LIST_ITEM | QUOTE | PROVISION | HEADING) || is_table_caption {
+                    gap_end = k;
+                    break;
+                }
+                gap_end += 1;
+            }
+            if gap_end > k
+                && gap_end < n
+                && pages[gap_end] == pg
+                && (lines.roles[gap_end] / 2) as u8 == TABLE
+            {
+                let prev_y0 = boxes[(k - 1) * 4 + 1];
+                let prev_y1 = boxes[(k - 1) * 4 + 3];
+                let next_y0 = boxes[gap_end * 4 + 1];
+                let next_y1 = boxes[gap_end * 4 + 3];
+                let y_lo = prev_y0.min(next_y0) - 0.03;
+                let y_hi = prev_y1.max(next_y1) + 0.03;
+                let span_ok = (next_y0 - prev_y1) <= 0.06 && (k..gap_end).all(|m| {
+                    let cy = 0.5 * (boxes[m * 4 + 1] + boxes[m * 4 + 3]);
+                    cy >= y_lo && cy <= y_hi
+                });
+                if span_ok {
+                    for m in k..gap_end {
+                        let mr = (lines.roles[m] / 2) as u8;
+                        lines.roles[m] = table_idx * 2 + (lines.roles[m] % 2);
+                        if type_probs.len() >= (m + 1) * 17 {
+                            let base = m * 17;
+                            let r_idx = usize::from(mr);
+                            type_probs[base + table_idx] += type_probs[base + r_idx];
+                            type_probs[base + r_idx] = 0.0;
+                        }
+                    }
+                    continue;
+                }
+            }
         }
         if role != NOTE || note_number(&views[k], texts[k]).is_some() {
             continue;
@@ -366,39 +923,69 @@ fn goes_on_in_column(
             && views[first].readings().is_empty()
             && first > 0
             && pages[first] > pages[first - 1];
+        let first_low_or_cont = texts[first].trim_start().chars().next().is_some_and(|c| {
+            c.is_lowercase() || matches!(c, ',' | ';' | ')' | ']')
+        });
+        let mid_sent_cross = first > 0
+            && pages[first] == pages[first - 1] + 1
+            && !marked[first]
+            && views[first].readings().is_empty()
+            && first_low_or_cont;
         if before[i].is_none()
             && BODY.contains(&key.0)
-            && (line_roles[first] % 2 == 0 || t0_continues)
+            && (line_roles[first] % 2 == 0 || t0_continues || mid_sent_cross)
             && views[first].margin().is_none()
             && views[first].count().is_none()
         {
             before[i] = last.get(&key).copied().filter(|&earlier| {
+                let r_lines = &regions.lines[regions.read[earlier]];
+                let prev_last = r_lines.last().copied().unwrap_or(regions.firsts[earlier]);
                 let prev_page = pages[regions.firsts[earlier]];
                 if prev_page + 1 < pages[first] {
                     return false;
                 }
-                if prev_page < pages[first] {
-                    let r_lines = &regions.lines[regions.read[earlier]];
-                    if r_lines.len() >= 2 {
-                        let max_w = r_lines
-                            .iter()
-                            .map(|&k| boxes[k * 4 + 2] - boxes[k * 4])
-                            .fold(0.0f32, f32::max);
-                        if let Some(&last_k) = r_lines.last() {
-                            let last_w = boxes[last_k * 4 + 2] - boxes[last_k * 4];
-                            let t_clean = texts[last_k]
-                                .trim()
-                                .trim_end_matches(['"', '\u{201D}', '\u{2019}', '\'', ')', ']']);
-                            if last_w < 0.72 * max_w && t_clean.ends_with(['.', '!', '?']) {
-                                return false;
-                            }
+                if !first_low_or_cont {
+                    let ha = boxes[prev_last * 4 + 3] - boxes[prev_last * 4 + 1];
+                    let hb = boxes[first * 4 + 3] - boxes[first * 4 + 1];
+                    if ha.min(hb) > 4.0 && (ha - hb).abs() > 0.35 * ha.max(hb) {
+                        return false;
+                    }
+                }
+                if prev_page < pages[first] && r_lines.len() >= 2 {
+                    let max_w = r_lines
+                        .iter()
+                        .map(|&k| boxes[k * 4 + 2] - boxes[k * 4])
+                        .fold(0.0f32, f32::max);
+                    if let Some(&last_k) = r_lines.last() {
+                        let last_w = boxes[last_k * 4 + 2] - boxes[last_k * 4];
+                        let t_clean = texts[last_k]
+                            .trim()
+                            .trim_end_matches(['"', '\u{201D}', '\u{2019}', '\'', ')', ']']);
+                        if last_w < 0.72 * max_w && t_clean.ends_with(['.', '!', '?']) {
+                            return false;
                         }
                     }
                 }
                 true
             });
         }
-        last.insert(key, i);
+        if BODY.contains(&key.0) {
+            if key.0 == crate::model::regions::QUOTE {
+                last.retain(|k, _| k.0 == crate::model::regions::TEXT || *k == key);
+            } else {
+                last.retain(|k, _| *k == key);
+            }
+            last.insert(key, i);
+        } else if matches!(
+            key.0,
+            crate::model::regions::TABLE
+                | crate::model::regions::PROVISION
+                | crate::model::regions::CONTENTS
+                | crate::model::regions::HEADING
+                | crate::model::regions::TITLE
+        ) {
+            last.clear();
+        }
     }
 }
 
@@ -471,17 +1058,23 @@ fn insert(
 /// its text opens on ("27" of "27 Ibid", as the gold's notes are numbered), else 0 for a note symbol, as a reference
 /// mark's value is (`evidence::references`).
 pub fn note_number(line: &LineView, text: &str) -> Option<u32> {
+    let not_year = |n: u32| !(1800..=2100).contains(&n);
     line.label()
+        .filter(|&n| not_year(n))
         .or_else(|| {
             line.readings()
                 .iter()
-                .find(|r| r.family.chars().all(|c| !c.is_alphabetic()))
+                .find(|r| r.family.chars().all(|c| !c.is_alphabetic()) && not_year(r.value))
                 .map(|r| r.value)
         })
-        .or_else(|| crate::rules::text::leading_figures(text).map(|(figures, _)| figures))
+        .or_else(|| {
+            crate::rules::text::leading_figures(text)
+                .map(|(figures, _)| figures)
+                .filter(|&n| not_year(n))
+        })
         .or_else(|| {
             text.trim_start()
-                .starts_with(['*', '\u{2020}', '\u{2021}', '\u{a7}'])
+                .starts_with(['*', '\u{2217}', '\u{2020}', '\u{2021}', '\u{a7}'])
                 .then_some(0)
         })
 }
@@ -959,9 +1552,10 @@ pub const TABLE_COLS: usize = 16;
 /// true, disabled by `no_joint`), unified log-odds line-chain linking over successor, predecessor, and opening probs;
 /// `order` (default true, disabled by `no_order`), reading-order decoding via `Order.successor`; `cells` (default true,
 /// disabled by `no_cells`), table-column decoding; `speakers` (default true, disabled by `no_speakers`), transcript
-/// speaker-label decoding; `order_w=X`, weight on `Order`'s document-level region role refinement head (default 0.5);
+/// speaker-label decoding; `order_w=X`, weight on `Order`'s document-level region role refinement head (default 1.2);
 /// `sure=X`, the successor's probability past which its link is kept unmatched by the predecessor's in non-joint mode
 /// (else 0.5); `start=X`, the probability past which a line starts a constituent document (else 0.5), as a logit.
+#[cfg(feature = "encoder")]
 pub struct Decode {
     pub marginal: bool,
     pub vote: bool,
@@ -974,6 +1568,7 @@ pub struct Decode {
     pub start: f32,
 }
 
+#[cfg(feature = "encoder")]
 pub fn decode_options() -> &'static Decode {
     static DECODE: std::sync::OnceLock<Decode> = std::sync::OnceLock::new();
     DECODE.get_or_init(|| {
@@ -988,7 +1583,7 @@ pub fn decode_options() -> &'static Decode {
             .iter()
             .find_map(|p| p.strip_prefix("order_w="))
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5);
+            .unwrap_or(1.2);
         let start: f32 = parts
             .iter()
             .find_map(|p| p.strip_prefix("start="))
@@ -1572,6 +2167,26 @@ mod model {
             }
             Ok((tokens, counts))
         }
+
+        /// Dequantized `dim`-wide embedding vectors for each token ID in `tokens`.
+        pub fn token_embeddings(
+            &self,
+            tokens: &[u32],
+            dim: usize,
+        ) -> std::result::Result<Vec<f32>, String> {
+            let emb = self
+                .embeddings
+                .as_ref()
+                .ok_or_else(|| "text model was loaded without embeddings".to_owned())?;
+            if emb.dim != dim {
+                return Err(format!("embedding dim is {}, requested {dim}", emb.dim));
+            }
+            let mut out = vec![0.0f32; tokens.len() * dim];
+            for (k, &tok) in tokens.iter().enumerate() {
+                emb.write_into(tok, &mut out[k * dim..(k + 1) * dim]);
+            }
+            Ok(out)
+        }
     }
 
     const CONTEXT: usize = 4 * 40 + 2 + SHAPE;
@@ -1658,6 +2273,8 @@ mod model {
     struct Begun {
         n: usize,
         text: Vec<f32>,
+        tokens: Vec<u32>,
+        tok_counts: Vec<usize>,
         anchors: Vec<i64>,
         t0: Vec<f32>,
         /// Each page's lines, in reading order.
@@ -1817,9 +2434,22 @@ mod model {
                 };
                 let num_templates = rows.len() / ROW;
 
+                let tok_vecs = if self.net.has_tok_seq() && !begun.tokens.is_empty() {
+                    match self.text.token_embeddings(&begun.tokens, m.text_dim) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            results.push(Err(e));
+                            continue;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 let det_out = self.net.run_detect(
                     &features,
                     &text,
+                    &tok_vecs,
+                    &begun.tok_counts,
                     &boxes,
                     &doc_pages,
                     &anchors,
@@ -1884,15 +2514,20 @@ mod model {
                     Some((*end - run.len(), *end))
                 })
                 .collect();
-            let text = if n == 0 {
-                Vec::new()
+            let (tokens, tok_counts, text) = if n == 0 {
+                (Vec::new(), Vec::new(), Vec::new())
             } else {
-                self.text
-                    .vectors(&doc.texts[..n], self.meta.text_dim, self.meta.text_parts)?
+                let (tokens, tok_counts) = self.text.tokens(&doc.texts[..n])?;
+                let text = self
+                    .text
+                    .vectors_of(&tokens, &tok_counts, self.meta.text_dim, self.meta.text_parts)?;
+                (tokens, tok_counts, text)
             };
             Ok(Begun {
                 n,
                 text,
+                tokens,
+                tok_counts,
                 anchors: inputs.anchors.iter().map(|&a| i64::from(a)).collect(),
                 t0: inputs.t0.iter().map(|&v| f32::from(v)).collect(),
                 runs,
@@ -1946,35 +2581,119 @@ mod model {
                 }
             };
             let mut at_pair = 0usize;
+            let role_crf = self.net.role_crf();
             for &(start, end) in runs {
                 let l = end - start;
-                for i in 0..l {
-                    let scores = &det.role[(start + i) * CLASSES..(start + i + 1) * CLASSES];
-                    lines.roles[start + i] = if decode.marginal || decode.vote || decode.joint {
-                        // Each region type's probability (opening and going on summed) and the opening's (over the types).
-                        let probs = softmax_rows(scores, CLASSES);
-                        let types: Vec<f32> =
-                            (0..17).map(|r| probs[r * 2] + probs[r * 2 + 1]).collect();
-                        let opens: f32 = (1..17).map(|r| probs[r * 2 + 1]).sum();
-                        if decode.vote || decode.joint {
-                            type_probs[(start + i) * 17..(start + i + 1) * 17]
-                                .copy_from_slice(&types);
+                if let Some((trans, start_b)) = role_crf {
+                    // Linear-chain CRF Viterbi decoding + Forward-Backward marginals over page lines.
+                    let mut v = vec![0.0f32; CLASSES];
+                    let mut v_next = vec![0.0f32; CLASSES];
+                    let mut bp = vec![0u8; l * CLASSES];
+                    for c in 0..CLASSES {
+                        v[c] = start_b[c] + det.role[start * CLASSES + c];
+                    }
+                    for t in 1..l {
+                        let emit = &det.role[(start + t) * CLASSES..(start + t + 1) * CLASSES];
+                        for cur in 0..CLASSES {
+                            let mut best_p = 0usize;
+                            let mut best_s = f32::NEG_INFINITY;
+                            for prev in 0..CLASSES {
+                                let cand = v[prev] + trans[prev * CLASSES + cur];
+                                if cand > best_s {
+                                    best_s = cand;
+                                    best_p = prev;
+                                }
+                            }
+                            v_next[cur] = best_s + emit[cur];
+                            bp[t * CLASSES + cur] = best_p as u8;
                         }
-                        if decode.joint {
-                            p_opens[start + i] = opens;
+                        v.copy_from_slice(&v_next);
+                    }
+                    let mut cur = argmax(&v);
+                    lines.roles[start + l - 1] = cur;
+                    for t in (1..l).rev() {
+                        cur = usize::from(bp[t * CLASSES + cur]);
+                        lines.roles[start + t - 1] = cur;
+                    }
+                    if decode.vote || decode.joint {
+                        let mut alpha = vec![0.0f32; l * CLASSES];
+                        let mut beta = vec![0.0f32; l * CLASSES];
+                        for c in 0..CLASSES {
+                            alpha[c] = start_b[c] + det.role[start * CLASSES + c];
                         }
-                        if decode.marginal {
-                            argmax(&types) * 2 + usize::from(opens > 0.5)
+                        let mut buf = [0.0f32; CLASSES];
+                        let lse = |xs: &[f32]| -> f32 {
+                            let top = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            top + xs.iter().map(|&x| (x - top).exp()).sum::<f32>().ln()
+                        };
+                        for t in 1..l {
+                            let emit = &det.role[(start + t) * CLASSES..(start + t + 1) * CLASSES];
+                            for cur in 0..CLASSES {
+                                for prev in 0..CLASSES {
+                                    buf[prev] = alpha[(t - 1) * CLASSES + prev] + trans[prev * CLASSES + cur];
+                                }
+                                alpha[t * CLASSES + cur] = lse(&buf) + emit[cur];
+                            }
+                        }
+                        for t in (0..l.saturating_sub(1)).rev() {
+                            let emit1 = &det.role[(start + t + 1) * CLASSES..(start + t + 2) * CLASSES];
+                            for prev in 0..CLASSES {
+                                for cur in 0..CLASSES {
+                                    buf[cur] = trans[prev * CLASSES + cur]
+                                        + emit1[cur]
+                                        + beta[(t + 1) * CLASSES + cur];
+                                }
+                                beta[t * CLASSES + prev] = lse(&buf);
+                            }
+                        }
+                        for t in 0..l {
+                            for c in 0..CLASSES {
+                                buf[c] = alpha[t * CLASSES + c] + beta[t * CLASSES + c];
+                            }
+                            let probs = softmax_rows(&buf, CLASSES);
+                            for r in 0..17 {
+                                type_probs[(start + t) * 17 + r] = probs[r * 2] + probs[r * 2 + 1];
+                            }
+                            if decode.joint {
+                                p_opens[start + t] = (1..17).map(|r| probs[r * 2 + 1]).sum();
+                            }
+                        }
+                    }
+                    for i in 0..l {
+                        (lines.marked[start + i], lines.starts[start + i]) = (
+                            det.flags[(start + i) * 2] > 0.0,
+                            det.flags[(start + i) * 2 + 1] > decode.start,
+                        );
+                    }
+                } else {
+                    for i in 0..l {
+                        let scores = &det.role[(start + i) * CLASSES..(start + i + 1) * CLASSES];
+                        lines.roles[start + i] = if decode.marginal || decode.vote || decode.joint {
+                            // Each region type's probability (opening and going on summed) and the opening's (over the types).
+                            let probs = softmax_rows(scores, CLASSES);
+                            let types: Vec<f32> =
+                                (0..17).map(|r| probs[r * 2] + probs[r * 2 + 1]).collect();
+                            let opens: f32 = (1..17).map(|r| probs[r * 2 + 1]).sum();
+                            if decode.vote || decode.joint {
+                                type_probs[(start + i) * 17..(start + i + 1) * 17]
+                                    .copy_from_slice(&types);
+                            }
+                            if decode.joint {
+                                p_opens[start + i] = opens;
+                            }
+                            if decode.marginal {
+                                argmax(&types) * 2 + usize::from(opens > 0.5)
+                            } else {
+                                argmax(scores)
+                            }
                         } else {
                             argmax(scores)
-                        }
-                    } else {
-                        argmax(scores)
-                    };
-                    (lines.marked[start + i], lines.starts[start + i]) = (
-                        det.flags[(start + i) * 2] > 0.0,
-                        det.flags[(start + i) * 2 + 1] > decode.start,
-                    );
+                        };
+                        (lines.marked[start + i], lines.starts[start + i]) = (
+                            det.flags[(start + i) * 2] > 0.0,
+                            det.flags[(start + i) * 2 + 1] > decode.start,
+                        );
+                    }
                 }
                 let w_stride = det.window + 1;
                 let mut pred_terms = vec![self.meta.line_far[1]; l * w_stride];
@@ -2490,10 +3209,20 @@ mod model {
                             let ord_s = reg_start[i];
                             let combined = 0.4 * det_s + 0.6 * ord_s;
                             lines.starts[first] =
-                                combined > decode.start + 0.5 && det_s > -1.0 && ord_s > -0.2;
+                                combined > decode.start + 0.15 && det_s > -1.5 && ord_s > -0.7;
                         }
                     }
                 }
+            }
+            if !oracle_region {
+                decode_page_labels_viterbi(
+                    &mut regions,
+                    pages,
+                    boxes,
+                    &type_probs,
+                    &texts,
+                    &lines.starts,
+                );
             }
             let (firsts, role) = (&regions.firsts, |i: usize| regions.role(i));
             let row_softmax = |logits: &[f32], rows: &[(usize, usize)]| -> Vec<f32> {
@@ -2594,22 +3323,23 @@ mod model {
                 let node_f32 = |of: &dyn Fn(usize) -> f32| -> Vec<f32> {
                     nodes.iter().map(|&i| of(firsts[i])).collect()
                 };
+                let od = self.meta.order_d();
                 let x: Vec<f32> = nodes
                     .iter()
-                    .flat_map(|&i| region_states[i * d..(i + 1) * d].iter().copied())
+                    .flat_map(|&i| region_states[i * od..(i + 1) * od].iter().copied())
                     .collect();
                 let node_openers: Vec<f32> = nodes
                     .iter()
                     .flat_map(|&i| opener[i * d..(i + 1) * d].iter().copied())
                     .collect();
-                let mut h_states = vec![0f32; h * d];
+                let mut h_states = vec![0f32; h * od];
                 nodes
                     .iter()
                     .enumerate()
                     .filter_map(|(at, &i)| Some((at, enclosing_heading[i]?)))
                     .for_each(|(at, hd)| {
-                        h_states[at * d..(at + 1) * d]
-                            .copy_from_slice(&region_states[hd * d..(hd + 1) * d])
+                        h_states[at * od..(at + 1) * od]
+                            .copy_from_slice(&region_states[hd * od..(hd + 1) * od])
                     });
                 let (node_templates, node_anchors) =
                     (node(&|_, k| templates[k]), node(&|_, k| anchors[k]));
@@ -2628,11 +3358,25 @@ mod model {
                     node(&|_, k| pages[k] as i64),
                     node(&|i, _| i64::from(role(i))),
                 );
+                let tree_nodes = super::trees::Nodes {
+                    templates: &node_templates,
+                    anchors: &node_anchors,
+                    family: &node_fam,
+                    value: &node_val,
+                    prefix: &node_pref,
+                    section: &node_sec,
+                    x0: &node_x0,
+                    size: &node_size,
+                    looks: &node_looks,
+                    pages: &node_pages,
+                    roles: &node_roles,
+                };
                 let out = self.net.run_construct(
                     construct,
                     &x,
                     &node_openers,
                     &h_states,
+                    Some(&tree_nodes),
                     &node_fam,
                     &node_val,
                     &node_pref,
@@ -2655,30 +3399,14 @@ mod model {
                     .collect();
                 let td = vectors[0].len() / h;
                 let scores = super::trees::Scores::new(
-                    super::trees::Nodes {
-                        templates: &node_templates,
-                        anchors: &node_anchors,
-                        family: &node_fam,
-                        value: &node_val,
-                        prefix: &node_pref,
-                        section: &node_sec,
-                        x0: &node_x0,
-                        size: &node_size,
-                        looks: &node_looks,
-                        pages: &node_pages,
-                        roles: &node_roles,
-                    },
+                    tree_nodes,
                     tables,
                     vectors,
                     td,
                 );
                 let node_firsts: Vec<usize> = nodes.iter().map(|&i| firsts[i]).collect();
-                Ok(insert_scored(
-                    &scores,
-                    &gaps,
-                    h,
-                    &resets(&node_firsts, &lines.starts),
-                ))
+                let tree_resets = resets(&node_firsts, &lines.starts);
+                Ok(insert_scored(&scores, &gaps, h, &tree_resets))
             };
             let opening = |i: usize| before[i].is_none();
             let headings: Vec<usize> = (0..count)
@@ -2912,12 +3640,51 @@ mod model {
                     }
                 }
                 for t_units in tables {
-                    if !t_units.iter().any(|u| u.len() >= 2) {
+                    // Merge adjacent single-line / same-band TABLE units on the same page with overlapping y
+                    // so multi-column tables whose cells were emitted as 1-line units still reconstruct rows.
+                    let mut visual_rows: Vec<Vec<usize>> = Vec::with_capacity(t_units.len());
+                    for u_lines in t_units {
+                        let non_empty: Vec<usize> = u_lines
+                            .iter()
+                            .copied()
+                            .filter(|&k| !texts[k].trim().is_empty())
+                            .collect();
+                        let same_band = if !non_empty.is_empty()
+                            && non_empty.iter().all(|&k| pages[k] == pages[non_empty[0]])
+                        {
+                            visual_rows.last().is_some_and(|prev| {
+                                let pg = pages[non_empty[0]];
+                                prev.iter()
+                                    .filter(|&&pk| !texts[pk].trim().is_empty() && pages[pk] == pg)
+                                    .any(|&pk| {
+                                        let py0 = boxes[pk * 4 + 1];
+                                        let py1 = boxes[pk * 4 + 3];
+                                        let ph = (py1 - py0).max(1e-3);
+                                        let pyc = 0.5 * (py0 + py1);
+                                        non_empty.iter().any(|&k| {
+                                            let y0 = boxes[k * 4 + 1];
+                                            let y1 = boxes[k * 4 + 3];
+                                            let kh = (y1 - y0).max(1e-3);
+                                            let yc = 0.5 * (y0 + y1);
+                                            (yc - pyc).abs() < 0.45 * kh.max(ph)
+                                        })
+                                    })
+                            })
+                        } else {
+                            false
+                        };
+                        if same_band {
+                            visual_rows.last_mut().unwrap().extend(u_lines);
+                        } else {
+                            visual_rows.push(u_lines);
+                        }
+                    }
+                    if !visual_rows.iter().any(|u| u.len() >= 2) {
                         continue;
                     }
                     let mut all_rows: Vec<Vec<(f32, f32, Vec<usize>)>> =
-                        Vec::with_capacity(t_units.len());
-                    for u_lines in &t_units {
+                        Vec::with_capacity(visual_rows.len());
+                    for u_lines in &visual_rows {
                         let mut row_cols: Vec<(f32, f32, Vec<usize>)> = Vec::new();
                         for &k in u_lines {
                             if texts[k].trim().is_empty() {
@@ -3008,6 +3775,36 @@ mod model {
                         }
                     }
                     let w_table = canon.len().max(2).min(TABLE_COLS);
+                    if !oracle_region
+                        && !(gold.is_some() && oracle_parts().contains("links"))
+                    {
+                        let mut remapped: HashMap<u32, u32> = HashMap::new();
+                        for u_lines in &visual_rows {
+                            let mut row_lines: Vec<usize> = u_lines.clone();
+                            row_lines.sort_unstable();
+                            row_lines.dedup();
+                            if row_lines.len() >= 2 {
+                                let row_first = row_lines[0];
+                                moves[row_first].opens = true;
+                                moves[row_first].resumes = None;
+                                for &lk in &row_lines[1..] {
+                                    moves[lk].opens = false;
+                                    moves[lk].resumes = Some(row_first as u32);
+                                    remapped.insert(lk as u32, row_first as u32);
+                                }
+                            }
+                        }
+                        if !remapped.is_empty() {
+                            for m in &mut moves {
+                                if let Some(prev) = m.resumes {
+                                    if let Some(&target) = remapped.get(&prev) {
+                                        m.resumes = Some(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let col_probs = softmax_rows(&det.table_col, TABLE_COLS);
                     for row in &all_rows {
                         let m_row = row.len();
                         if m_row < 2 {
@@ -3024,15 +3821,16 @@ mod model {
                                 } else {
                                     w_table - 1
                                 };
+                                let cw = (cx1 - cx0).max(1e-3);
                                 let cost = |c: usize| -> f32 {
                                     let x_ov = (cx1.min(canon[c].1) - cx0.max(canon[c].0)).max(0.0);
                                     let prior = members
                                         .iter()
-                                        .filter_map(|&k| det.table_col.get(k * TABLE_COLS + c))
+                                        .filter_map(|&k| col_probs.get(k * TABLE_COLS + c))
                                         .copied()
                                         .sum::<f32>()
                                         / (members.len().max(1) as f32);
-                                    (cx0 - canon[c].0).abs() - x_ov - 0.002 * prior.clamp(-10.0, 10.0)
+                                    (cx0 - canon[c].0).abs() - x_ov / cw - 0.08 * prior
                                 };
                                 (min_c..=max_c)
                                     .min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
@@ -3052,24 +3850,12 @@ mod model {
                 }
             }
             if decode.speakers {
-                let to_u16 = |t: &str, b: usize| t[..b.min(t.len())].encode_utf16().count() as u32;
                 for k in 0..n {
-                    let mut spans = Vec::new();
-                    if det.speaker.get(k).copied().unwrap_or(0.0) > 0.0 {
-                        let t = texts[k];
-                        for (s, e) in crate::rules::layout::speaker_labels(t) {
-                            spans.push((to_u16(t, s), to_u16(t, e)));
-                        }
-                        if spans.is_empty() {
-                            if let Some(colon) = t.find(':') {
-                                let raw = &t[..=colon];
-                                let lead = raw.len() - raw.trim_start().len();
-                                if lead < raw.len() && raw[lead..].encode_utf16().count() <= 45 {
-                                    spans.push((to_u16(t, lead), to_u16(t, colon + 1)));
-                                }
-                            }
-                        }
-                    }
+                    let spans = if det.speaker.get(k).copied().unwrap_or(0.0) > 0.0 {
+                        extract_speaker_spans(texts[k])
+                    } else {
+                        Vec::new()
+                    };
                     moves[k].speakers = Some(spans);
                 }
             }
@@ -3327,12 +4113,21 @@ mod tests {
             normalize: true,
             vocab_size: 4,
             unknown: 1,
+            tok_seq_dim: 0,
+            page_layers: 0,
+            order_doc_ctx: false,
+            order_global_layers: 0,
+            order_geom: false,
+            order_d: d,
+            has_role_crf: false,
             trees: HashMap::from([("headings".to_owned(), tree_tbl)]),
         };
         let net = super::super::net::Net::from_tensors(&all, &meta).unwrap();
         let det = net.run_detect(
             &vec![0.1f32; 4 * 264],
             &vec![0.1f32; 4 * 12],
+            &[],
+            &[],
             &[0.1, 0.1, 0.5, 0.12, 0.1, 0.2, 0.5, 0.22, 0.1, 0.3, 0.5, 0.32, 0.0, 0.0, 0.0, 0.0],
             &[0, 0, 0, -1],
             &[0, 1, 2, 0],
@@ -3382,6 +4177,7 @@ mod tests {
             &ord.regions[..2 * d],
             &vec![0.1f32; 2 * d],
             &vec![0.1f32; 2 * d],
+            None,
             &[1, 1],
             &[1, 2],
             &[1, 1],
@@ -3393,5 +4189,543 @@ mod tests {
         );
         assert_eq!(tree.gap.len(), 8);
         assert!(tree.gap.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn decode_page_labels_viterbi_rescues_consecutive_and_suppresses_years() {
+        use super::{FURNITURE, PAGE_LABEL, Regions, decode_page_labels_viterbi};
+        let mut regions = Regions {
+            lines: (0..9).map(|i| vec![i]).collect(),
+            roles: vec![
+                FURNITURE, FURNITURE, PAGE_LABEL, // p0, p1 missed folios + p0 const year 2010
+                PAGE_LABEL, PAGE_LABEL,            // p1 const year 2010, p2 const year 2010 + prose
+                PAGE_LABEL, PAGE_LABEL,            // p2 ".", p3 prose
+                FURNITURE, PAGE_LABEL,             // p3 "Page 4", p2 good folio
+            ],
+            read: (0..9).collect(),
+            firsts: (0..9).collect(),
+        };
+        let pages = [0, 1, 0, 1, 2, 2, 3, 3, 2];
+        let texts = [
+            "1",
+            "2",
+            "2010",
+            "2010",
+            "2010",
+            ".",
+            "great deal, but confined my words to religious",
+            "4",
+            "3",
+        ];
+        // Consistent bottom-right folio band (y ~ 0.92, x ~ 0.90) vs top running-head year (y ~ 0.05)
+        let boxes = [
+            0.88, 0.90, 0.92, 0.93, // 0: "1" on p0
+            0.88, 0.90, 0.92, 0.93, // 1: "2" on p1
+            0.45, 0.04, 0.55, 0.07, // 2: "2010" on p0
+            0.45, 0.04, 0.55, 0.07, // 3: "2010" on p1
+            0.45, 0.04, 0.55, 0.07, // 4: "2010" on p2
+            0.10, 0.50, 0.12, 0.52, // 5: "." on p2
+            0.10, 0.50, 0.80, 0.53, // 6: prose on p3
+            0.88, 0.90, 0.92, 0.93, // 7: "4" on p3
+            0.88, 0.90, 0.92, 0.93, // 8: "3" on p2
+        ];
+        let mut type_probs = vec![0.0f32; 9 * 17];
+        type_probs[0 * 17 + usize::from(PAGE_LABEL)] = 0.08;
+        type_probs[1 * 17 + usize::from(PAGE_LABEL)] = 0.08;
+        type_probs[2 * 17 + usize::from(PAGE_LABEL)] = 0.80;
+        type_probs[3 * 17 + usize::from(PAGE_LABEL)] = 0.80;
+        type_probs[4 * 17 + usize::from(PAGE_LABEL)] = 0.80;
+        type_probs[5 * 17 + usize::from(PAGE_LABEL)] = 0.60;
+        type_probs[6 * 17 + usize::from(PAGE_LABEL)] = 0.60;
+        type_probs[7 * 17 + usize::from(PAGE_LABEL)] = 0.08;
+        type_probs[8 * 17 + usize::from(PAGE_LABEL)] = 0.90;
+        let starts = [false; 9];
+        decode_page_labels_viterbi(&mut regions, &pages, &boxes, &type_probs, &texts, &starts);
+        assert_eq!(
+            regions.roles,
+            vec![
+                PAGE_LABEL, PAGE_LABEL, FURNITURE,
+                FURNITURE, FURNITURE,
+                FURNITURE, FURNITURE,
+                PAGE_LABEL, PAGE_LABEL,
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_page_labels_viterbi_handles_duplex_margins_and_roman_to_arabic() {
+        use super::{FURNITURE, PAGE_LABEL, Regions, decode_page_labels_viterbi};
+        let mut regions = Regions {
+            lines: (0..4).map(|i| vec![i]).collect(),
+            roles: vec![FURNITURE; 4],
+            read: (0..4).collect(),
+            firsts: (0..4).collect(),
+        };
+        let pages = [0, 1, 2, 3];
+        let texts = ["ii", "iii", "1", "2"];
+        // Alternating left/right duplex margins at y=0.06
+        let boxes = [
+            0.08, 0.05, 0.12, 0.08, // p0 left
+            0.88, 0.05, 0.92, 0.08, // p1 right (mirrored)
+            0.08, 0.05, 0.12, 0.08, // p2 left
+            0.88, 0.05, 0.92, 0.08, // p3 right (mirrored)
+        ];
+        let mut type_probs = vec![0.0f32; 4 * 17];
+        for i in 0..4 {
+            type_probs[i * 17 + usize::from(PAGE_LABEL)] = 0.12;
+        }
+        decode_page_labels_viterbi(&mut regions, &pages, &boxes, &type_probs, &texts, &[false; 4]);
+        assert_eq!(regions.roles, vec![PAGE_LABEL; 4]);
+    }
+
+    #[test]
+    fn decode_page_labels_viterbi_rescues_explicit_edge_keywords() {
+        use super::{FURNITURE, PAGE_LABEL, Regions, decode_page_labels_viterbi};
+        let mut regions = Regions {
+            lines: vec![vec![0], vec![1], vec![2], vec![3], vec![4]],
+            roles: vec![FURNITURE; 5],
+            read: vec![0, 1, 2, 3, 4],
+            firsts: vec![0, 1, 2, 3, 4],
+        };
+        let pages = [0, 1, 2, 3, 4];
+        let boxes = [
+            0.45, 0.90, 0.55, 0.93, // bottom edge "-5-"
+            0.40, 0.04, 0.60, 0.07, // top edge "Page 4"
+            0.35, 0.05, 0.70, 0.08, // top edge "Appendix 1, Page 1"
+            0.40, 0.50, 0.60, 0.53, // mid-page "Page 4" -> keep FURNITURE
+            0.40, 0.05, 0.60, 0.08, // top edge low prob -> keep FURNITURE
+        ];
+        let mut type_probs = vec![0.0f32; 5 * 17];
+        for i in 0..4 {
+            type_probs[i * 17 + usize::from(PAGE_LABEL)] = 0.15;
+        }
+        type_probs[4 * 17 + usize::from(PAGE_LABEL)] = 0.05;
+        let texts = ["-5-", "Page 4", "Appendix 1, Page 1", "Page 4", "Page 9"];
+        let starts = [false, true, true, true, true];
+        decode_page_labels_viterbi(&mut regions, &pages, &boxes, &type_probs, &texts, &starts);
+        assert_eq!(
+            regions.roles,
+            vec![PAGE_LABEL, PAGE_LABEL, PAGE_LABEL, FURNITURE, FURNITURE]
+        );
+    }
+
+    #[test]
+    fn parse_folio_candidate_handles_punctuated_page_keywords() {
+        use super::parse_folio_candidate;
+        assert_eq!(parse_folio_candidate("PAGE : 2"), Some((1, 2, true)));
+        assert_eq!(parse_folio_candidate("PAGE:3"), Some((1, 3, true)));
+        assert_eq!(parse_folio_candidate("Page - 14"), Some((1, 14, true)));
+        assert_eq!(parse_folio_candidate("Page 4 of 23"), Some((1, 4, true)));
+    }
+
+    #[test]
+    fn extract_speaker_spans_handles_quoted_dashed_and_period_speakers() {
+        use super::extract_speaker_spans;
+        assert_eq!(extract_speaker_spans("“ Q. What did he say ?"), vec![(2, 4)]);
+        assert_eq!(extract_speaker_spans("“Q. Did he say anything further ?"), vec![(1, 3)]);
+        assert_eq!(extract_speaker_spans("“ Mr. Travis\u{2014}I object"), vec![(2, 13)]);
+        assert_eq!(extract_speaker_spans("Mr. B. What do you propose"), vec![(0, 6)]);
+        assert_eq!(extract_speaker_spans("Dr. Campbell."), vec![(0, 13)]);
+        assert_eq!(extract_speaker_spans("Q"), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn v2_tok_seq_pages_and_doc_ctx_forward_is_finite() {
+        let mut all = HashMap::new();
+        let add_lin = |map: &mut HashMap<String, Tensor>, prefix: &str, out: usize, inp: usize, bias: bool| {
+            map.insert(format!("{prefix}.w_q"), Tensor::i8(&format!("{prefix}.w_q"), vec![out, inp], &vec![1i8; out * inp]));
+            map.insert(format!("{prefix}.w_s"), Tensor::f32(&format!("{prefix}.w_s"), vec![out], &vec![0.01f32; out]));
+            if bias {
+                map.insert(format!("{prefix}.b"), Tensor::f32(&format!("{prefix}.b"), vec![out], &vec![0.0f32; out]));
+            }
+        };
+        let add_ln = |map: &mut HashMap<String, Tensor>, prefix: &str, dim: usize| {
+            map.insert(format!("{prefix}.w"), Tensor::f32(&format!("{prefix}.w"), vec![dim], &vec![1.0f32; dim]));
+            map.insert(format!("{prefix}.b"), Tensor::f32(&format!("{prefix}.b"), vec![dim], &vec![0.0f32; dim]));
+        };
+        let add_emb = |map: &mut HashMap<String, Tensor>, prefix: &str, rows: usize, dim: usize| {
+            map.insert(format!("{prefix}.w"), Tensor::f32(&format!("{prefix}.w"), vec![rows, dim], &vec![0.05f32; rows * dim]));
+        };
+        let add_layer = |map: &mut HashMap<String, Tensor>, prefix: &str, dim: usize, hd: usize, sb: bool| {
+            add_ln(map, &format!("{prefix}.norm1"), dim);
+            add_ln(map, &format!("{prefix}.norm2"), dim);
+            add_lin(map, &format!("{prefix}.qkv"), 3 * dim, dim, true);
+            add_lin(map, &format!("{prefix}.out"), dim, dim, true);
+            add_ln(map, &format!("{prefix}.q_norm"), hd);
+            add_ln(map, &format!("{prefix}.k_norm"), hd);
+            add_lin(map, &format!("{prefix}.feed.0"), 2 * dim, dim, true);
+            add_lin(map, &format!("{prefix}.feed.2"), dim, 2 * dim, true);
+            if sb {
+                add_lin(map, &format!("{prefix}.spatial_bias"), dim / hd, 7, true);
+            }
+        };
+
+        let (d, td, ts_h) = (16, 16, 16);
+        add_lin(&mut all, "detect.text.0", d, 12, true);
+        add_ln(&mut all, "detect.text.2", d);
+        add_lin(&mut all, "detect.tok_seq.proj", ts_h, 4, true);
+        all.insert("detect.tok_seq.conv3_w".to_owned(), Tensor::f32("detect.tok_seq.conv3_w", vec![3, ts_h], &vec![0.1f32; 3 * ts_h]));
+        all.insert("detect.tok_seq.conv3_b".to_owned(), Tensor::f32("detect.tok_seq.conv3_b", vec![ts_h], &vec![0.0f32; ts_h]));
+        all.insert("detect.tok_seq.conv5_w".to_owned(), Tensor::f32("detect.tok_seq.conv5_w", vec![5, ts_h], &vec![0.1f32; 5 * ts_h]));
+        all.insert("detect.tok_seq.conv5_b".to_owned(), Tensor::f32("detect.tok_seq.conv5_b", vec![ts_h], &vec![0.0f32; ts_h]));
+        add_lin(&mut all, "detect.tok_seq.pw", ts_h, 2 * ts_h, true);
+        add_lin(&mut all, "detect.tok_seq.attn", 4, ts_h, true);
+        add_ln(&mut all, "detect.tok_seq.out.0", 3 * ts_h);
+        add_lin(&mut all, "detect.tok_seq.out.1", d, 3 * ts_h, true);
+
+        add_lin(&mut all, "detect.position.0", d, 6, true);
+        add_lin(&mut all, "detect.position.2", d, d, true);
+        add_ln(&mut all, "detect.position.4", d);
+        add_lin(&mut all, "detect.look.0", d, 264, true);
+        add_ln(&mut all, "detect.look.2", d);
+        add_emb(&mut all, "detect.anchor", 10, d);
+        add_lin(&mut all, "detect.decided.0", d, 27, true);
+        add_ln(&mut all, "detect.decided.2", d);
+        add_lin(&mut all, "detect.fuse", d, 5 * d, true);
+        add_layer(&mut all, "detect.pre.0", d, 16, true);
+        add_layer(&mut all, "detect.post.0", d, 16, true);
+        add_lin(&mut all, "detect.trans_geom.0", d, 12, true);
+        add_lin(&mut all, "detect.trans_geom.2", d, d, true);
+        add_ln(&mut all, "detect.trans_fuse.0", 3 * d);
+        add_lin(&mut all, "detect.trans_fuse.1", d, 3 * d, true);
+        add_lin(&mut all, "detect.trans_fuse.3", d, d, true);
+        for hname in ["detect.successor", "detect.predecessor"] {
+            add_lin(&mut all, &format!("{hname}.q"), 8, d, true);
+            add_lin(&mut all, &format!("{hname}.k"), 8, d, true);
+            add_lin(&mut all, &format!("{hname}.r.0"), 64, 18, true);
+            add_lin(&mut all, &format!("{hname}.r.2"), 1, 64, true);
+        }
+        add_lin(&mut all, "detect.role", 34, d, true);
+        add_lin(&mut all, "detect.flags", 2, d, true);
+        add_lin(&mut all, "detect.table_col", 16, d, true);
+        add_lin(&mut all, "detect.speaker", 1, d, true);
+
+        add_lin(&mut all, "templates.row.0", d, 20, true);
+        add_ln(&mut all, "templates.row.2", d);
+        add_lin(&mut all, "templates.pool", d, d, true);
+        add_layer(&mut all, "templates.encoder.0", d, 16, false);
+        add_lin(&mut all, "templates.back.0", d, d, true);
+        add_ln(&mut all, "templates.back.1", d);
+
+        add_lin(&mut all, "pages.in_proj.0", d, 3 * d, true);
+        add_ln(&mut all, "pages.in_proj.2", d);
+        add_layer(&mut all, "pages.encoder.0", d, 16, false);
+        add_ln(&mut all, "pages.back.0", d);
+        add_lin(&mut all, "pages.back.1", 3 * d, d, true);
+
+        add_lin(&mut all, "order.pool.0", d, d, true);
+        add_lin(&mut all, "order.pool.2", 1, d, true);
+        add_emb(&mut all, "order.role.0", 17, d);
+        add_ln(&mut all, "order.role.2", d);
+        add_lin(&mut all, "order.fuse", d, 4 * d, true);
+        add_lin(&mut all, "order.geom", d, 8, true);
+        add_layer(&mut all, "order.encoder.0", d, 16, false);
+        add_layer(&mut all, "order.encoder.1", d, 16, false);
+        add_ln(&mut all, "order.doc_ctx.0", 2 * d);
+        add_lin(&mut all, "order.doc_ctx.1", d, 2 * d, true);
+        add_lin(&mut all, "order.doc_ctx.3", d, d, true);
+        add_ln(&mut all, "order.global_blocks.in_proj.0", 2 * d);
+        add_lin(&mut all, "order.global_blocks.in_proj.1", d, 2 * d, true);
+        add_lin(&mut all, "order.global_blocks.in_proj.3", d, d, true);
+        add_layer(&mut all, "order.global_blocks.encoder.0", d, 16, false);
+        add_ln(&mut all, "order.global_blocks.back.0", d);
+        add_lin(&mut all, "order.global_blocks.back.1", d, d, true);
+        for hname in ["order.goes_on", "order.note_of", "order.successor"] {
+            add_lin(&mut all, &format!("{hname}.q"), 8, d, true);
+            add_lin(&mut all, &format!("{hname}.k"), 8, d, true);
+            add_lin(&mut all, &format!("{hname}.r.0"), 64, 25, true);
+            add_lin(&mut all, &format!("{hname}.r.2"), 1, 64, true);
+        }
+        add_lin(&mut all, "order.role_head", 17, d, true);
+        add_lin(&mut all, "order.start_head", 1, d, true);
+        add_lin(&mut all, "order.doc_kind_head", 15, d, true);
+
+        for tname in ["headings", "bodies"] {
+            add_emb(&mut all, &format!("{tname}.node_role"), 17, td);
+            add_emb(&mut all, &format!("{tname}.node_fam"), 64, td);
+            add_lin(&mut all, &format!("{tname}.node_geom"), td, 4, true);
+            add_lin(&mut all, &format!("{tname}.enclosing"), td, d, false);
+            add_lin(&mut all, &format!("{tname}.opener_proj"), td, d, false);
+            add_layer(&mut all, &format!("{tname}.layers.0"), td, 16, false);
+            add_lin(&mut all, &format!("{tname}.parent.q"), 8, td, true);
+            add_lin(&mut all, &format!("{tname}.parent.k"), 8, td, true);
+            add_lin(&mut all, &format!("{tname}.sibling.q"), 8, td, true);
+            add_lin(&mut all, &format!("{tname}.sibling.k"), 8, td, true);
+            add_lin(&mut all, &format!("{tname}.gap"), 4, td, true);
+        }
+
+        let tree_tbl: super::super::trees::Tables = serde_json::from_value(serde_json::json!({
+            "table": vec![[0.0f32, 0.0f32]; 105],
+            "scale": [[0.0f32, 0.0f32], [0.0f32, 0.0f32]],
+            "offsets": [0, 19, 31, 79, 88, 104],
+        }))
+        .unwrap();
+        let meta = Meta {
+            width: 92,
+            text_dim: 4,
+            text_parts: 3,
+            d,
+            classes: 34,
+            row_width: 20,
+            line_window: 8,
+            line_far: [0.0, 0.0],
+            line_block: 4,
+            order_block: 4,
+            link_dim: 8,
+            order_window: 16,
+            order_link_dim: 8,
+            order_far: HashMap::new(),
+            normalize: true,
+            vocab_size: 4,
+            unknown: 1,
+            tok_seq_dim: ts_h,
+            page_layers: 1,
+            order_doc_ctx: true,
+            order_global_layers: 1,
+            order_geom: true,
+            order_d: d,
+            has_role_crf: false,
+            trees: HashMap::from([("headings".to_owned(), tree_tbl)]),
+        };
+        let net = super::super::net::Net::from_tensors(&all, &meta).unwrap();
+        assert!(net.has_tok_seq());
+        let tok_vecs = vec![0.25f32; 5 * 4];
+        let tok_counts = [3usize, 0, 2];
+        let det = net.run_detect(
+            &vec![0.1f32; 4 * 264],
+            &vec![0.1f32; 4 * 12],
+            &tok_vecs,
+            &tok_counts,
+            &[0.1, 0.05, 0.5, 0.09, 0.1, 0.45, 0.5, 0.50, 0.4, 0.90, 0.6, 0.93, 0.0, 0.0, 0.0, 0.0],
+            &[0, 0, 1, -1],
+            &[0, 1, 2, 0],
+            &vec![0.0f32; 4 * 27],
+            &[true, true, true, false],
+            &[0, 0, 0, 0],
+            &vec![0.0f32; 20],
+            3,
+            4,
+            1,
+            &meta,
+            1,
+        );
+        assert_eq!(det.role.len(), 3 * 34);
+        assert!(det.role.iter().all(|v| v.is_finite()));
+        assert!(det.states.iter().all(|v| v.is_finite()));
+        let ord = net.run_order(
+            &det.states,
+            &[0, 0, 1],
+            &vec![0.1f32; 4 * d],
+            &vec![0.1f32; 4 * d],
+            &[1, 3, 0, 0],
+            &[true, true, false, false],
+            &[0.1, 0.05, 0.5, 0.5, 0.4, 0.9, 0.6, 0.93, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[0, 1, -1, -1],
+            &[0, 0],
+            &[0, 1],
+            &[0],
+            &[0],
+            &[false],
+            &[0],
+            &[0],
+            4,
+            &meta,
+            1,
+        );
+        assert_eq!(ord.regions.len(), 4 * d);
+        assert!(ord.regions.iter().all(|v| v.is_finite()));
+
+        // Verify asymmetric order_d = 16 vs line d = 32 and optional role_crf tensors.
+        let (ad, aod, atd) = (32usize, 16usize, 16usize);
+        let mut asym = HashMap::new();
+        add_lin(&mut asym, "detect.text.0", ad, 12, true);
+        add_ln(&mut asym, "detect.text.2", ad);
+        add_lin(&mut asym, "detect.position.0", ad, 6, true);
+        add_lin(&mut asym, "detect.position.2", ad, ad, true);
+        add_ln(&mut asym, "detect.position.4", ad);
+        add_lin(&mut asym, "detect.look.0", ad, 302, true);
+        add_ln(&mut asym, "detect.look.2", ad);
+        add_emb(&mut asym, "detect.anchor", 10, ad);
+        add_lin(&mut asym, "detect.decided.0", ad, 27, true);
+        add_ln(&mut asym, "detect.decided.2", ad);
+        add_lin(&mut asym, "detect.fuse", ad, 5 * ad, true);
+        add_layer(&mut asym, "detect.pre.0", ad, 16, true);
+        add_layer(&mut asym, "detect.post.0", ad, 16, true);
+        add_lin(&mut asym, "detect.trans_geom.0", ad, 12, true);
+        add_lin(&mut asym, "detect.trans_geom.2", ad, ad, true);
+        add_ln(&mut asym, "detect.trans_fuse.0", 3 * ad);
+        add_lin(&mut asym, "detect.trans_fuse.1", ad, 3 * ad, true);
+        add_lin(&mut asym, "detect.trans_fuse.3", ad, ad, true);
+        for hname in ["detect.successor", "detect.predecessor"] {
+            add_lin(&mut asym, &format!("{hname}.q"), 8, ad, true);
+            add_lin(&mut asym, &format!("{hname}.k"), 8, ad, true);
+            add_lin(&mut asym, &format!("{hname}.r.0"), 64, 18, true);
+            add_lin(&mut asym, &format!("{hname}.r.2"), 1, 64, true);
+        }
+        add_lin(&mut asym, "detect.role", 34, ad, true);
+        asym.insert("detect.role_crf".to_owned(), Tensor::f32("detect.role_crf", vec![34, 34], &vec![0.05f32; 34 * 34]));
+        asym.insert("detect.role_crf_start".to_owned(), Tensor::f32("detect.role_crf_start", vec![34], &vec![0.01f32; 34]));
+        add_lin(&mut asym, "detect.flags", 2, ad, true);
+        add_lin(&mut asym, "detect.table_col", 16, ad, true);
+        add_lin(&mut asym, "detect.speaker", 1, ad, true);
+        add_lin(&mut asym, "templates.row.0", ad, 20, true);
+        add_ln(&mut asym, "templates.row.2", ad);
+        add_lin(&mut asym, "templates.pool", ad, ad, true);
+        add_layer(&mut asym, "templates.encoder.0", ad, 16, false);
+        add_lin(&mut asym, "templates.back.0", ad, ad, true);
+        add_ln(&mut asym, "templates.back.1", ad);
+
+        add_lin(&mut asym, "order.pool.0", ad, ad, true);
+        add_lin(&mut asym, "order.pool.2", 1, ad, true);
+        add_emb(&mut asym, "order.role.0", 17, aod);
+        add_ln(&mut asym, "order.role.2", aod);
+        add_lin(&mut asym, "order.fuse", aod, 3 * ad + aod, true);
+        add_layer(&mut asym, "order.encoder.0", aod, 16, false);
+        for hname in ["order.goes_on", "order.note_of", "order.successor"] {
+            add_lin(&mut asym, &format!("{hname}.q"), 8, aod, true);
+            add_lin(&mut asym, &format!("{hname}.k"), 8, aod, true);
+            add_lin(&mut asym, &format!("{hname}.r.0"), 64, 25, true);
+            add_lin(&mut asym, &format!("{hname}.r.2"), 1, 64, true);
+        }
+        add_lin(&mut asym, "order.role_head", 17, aod, true);
+        add_lin(&mut asym, "order.start_head", 1, aod, true);
+        add_lin(&mut asym, "order.doc_kind_head", 15, aod, true);
+
+        for tname in ["headings", "bodies"] {
+            add_emb(&mut asym, &format!("{tname}.node_role"), 17, atd);
+            add_emb(&mut asym, &format!("{tname}.node_fam"), 64, atd);
+            add_lin(&mut asym, &format!("{tname}.node_geom"), atd, 4, true);
+            add_lin(&mut asym, &format!("{tname}.enclosing"), atd, aod, false);
+            add_lin(&mut asym, &format!("{tname}.opener_proj"), atd, ad, false);
+            add_layer(&mut asym, &format!("{tname}.layers.0"), atd, 16, false);
+            add_lin(&mut asym, &format!("{tname}.parent.q"), 8, atd, true);
+            add_lin(&mut asym, &format!("{tname}.parent.k"), 8, atd, true);
+            add_lin(&mut asym, &format!("{tname}.sibling.q"), 8, atd, true);
+            add_lin(&mut asym, &format!("{tname}.sibling.k"), 8, atd, true);
+            add_lin(&mut asym, &format!("{tname}.gap"), 4, atd, true);
+        }
+        let asym_meta = Meta {
+            width: 136,
+            text_dim: 4,
+            text_parts: 3,
+            d: ad,
+            classes: 34,
+            row_width: 20,
+            line_window: 8,
+            line_far: [0.0, 0.0],
+            line_block: 4,
+            order_block: 4,
+            link_dim: 8,
+            order_window: 16,
+            order_link_dim: 8,
+            order_far: HashMap::new(),
+            normalize: true,
+            vocab_size: 4,
+            unknown: 1,
+            tok_seq_dim: 0,
+            page_layers: 0,
+            order_doc_ctx: false,
+            order_global_layers: 0,
+            order_geom: false,
+            order_d: aod,
+            has_role_crf: true,
+            trees: HashMap::new(),
+        };
+        let asym_net = super::super::net::Net::from_tensors(&asym, &asym_meta).unwrap();
+        assert!(asym_net.role_crf().is_some());
+        let adet = asym_net.run_detect(
+            &vec![0.1f32; 4 * 302],
+            &vec![0.1f32; 4 * 12],
+            &[],
+            &[],
+            &[0.1, 0.05, 0.5, 0.09, 0.1, 0.45, 0.5, 0.50, 0.4, 0.90, 0.6, 0.93, 0.0, 0.0, 0.0, 0.0],
+            &[0, 0, 1, -1],
+            &[0, 1, 2, 0],
+            &vec![0.0f32; 4 * 27],
+            &[true, true, true, false],
+            &[0, 0, 0, 0],
+            &vec![0.0f32; 20],
+            3,
+            4,
+            1,
+            &asym_meta,
+            1,
+        );
+        assert_eq!(adet.states.len(), 3 * ad);
+        let aord = asym_net.run_order(
+            &adet.states,
+            &[0, 0, 1],
+            &vec![0.1f32; 4 * ad],
+            &vec![0.1f32; 4 * ad],
+            &[1, 3, 0, 0],
+            &[true, true, false, false],
+            &[0.1, 0.05, 0.5, 0.5, 0.4, 0.9, 0.6, 0.93, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &[0, 1, -1, -1],
+            &[0, 0],
+            &[0, 1],
+            &[0],
+            &[0],
+            &[false],
+            &[0],
+            &[0],
+            4,
+            &asym_meta,
+            1,
+        );
+        assert_eq!(aord.regions.len(), 4 * aod);
+        assert!(aord.regions.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn clamp_mid_page_notes_preserves_table_digits_and_bridges_trapped_gaps() {
+        use super::{HEADING, Lines, TABLE, TEXT, clamp_mid_page_notes};
+        let t_open = usize::from(TABLE) * 2 + 1;
+        let t_cont = usize::from(TABLE) * 2;
+        let h_open = usize::from(HEADING) * 2 + 1;
+        let p_open = usize::from(TEXT) * 2 + 1;
+        let mut lines = Lines {
+            roles: vec![t_open, t_cont, h_open, t_open, t_cont, p_open, p_open],
+            marked: vec![false; 7],
+            starts: vec![false; 7],
+            links: (0..7).collect(),
+        };
+        let probs = vec![0.0f32; 7 * 17];
+        let pages = [0usize, 0, 0, 0, 0, 1, 1];
+        let boxes = [
+            0.10, 0.20, 0.40, 0.22, // 0: "CHANNEL PLANTING"
+            0.42, 0.20, 0.44, 0.22, // 1: "1" narrow digit inside table -> MUST stay TABLE
+            0.20, 0.23, 0.60, 0.25, // 2: "LANDSCAPE DRAWINGS" heading gap -> bridges to TABLE
+            0.10, 0.26, 0.40, 0.28, // 3: "Greenland" -> TABLE
+            0.10, 0.29, 0.12, 0.31, // 4: "2" -> stays TABLE
+            0.10, 0.50, 0.80, 0.52, // 5: body TEXT
+            0.82, 0.50, 0.84, 0.52, // 6: lone prose TEXT
+        ];
+        // Make line 6 accidentally TABLE on page 1 away from any TABLE -> gets demoted
+        lines.roles[6] = t_open;
+        let ev = crate::model::evidence::Evidence::default();
+        let fences = crate::model::fences::Fences::default();
+        let table = crate::model::machine::lines::LineTable {
+            readings: vec![vec![]; 7],
+            references: vec![vec![]; 7],
+            looks: vec![0; 7],
+            margin_rows: HashMap::new(),
+            margins: HashMap::new(),
+        };
+        let views: Vec<crate::model::machine::machine::LineView<'_>> = (0..7)
+            .map(|k| crate::model::machine::machine::LineView {
+                place: k as u32,
+                evidence: &ev,
+                fences: &fences,
+                table: &table,
+            })
+            .collect();
+        let texts = ["CHANNEL PLANTING", "1", "LANDSCAPE DRAWINGS", "Greenland", "2", "See note", "3"];
+        let mut type_probs = probs;
+        clamp_mid_page_notes(&mut lines, &mut type_probs, &pages, &boxes, &views, &texts);
+        assert_eq!((lines.roles[1] / 2) as u8, TABLE);
+        assert_eq!((lines.roles[2] / 2) as u8, TABLE);
+        assert_eq!((lines.roles[4] / 2) as u8, TABLE);
+        assert_eq!((lines.roles[6] / 2) as u8, TEXT);
     }
 }

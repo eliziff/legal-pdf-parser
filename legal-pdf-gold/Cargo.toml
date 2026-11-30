@@ -6,9 +6,8 @@ license = "MIT"
 description = "What the structure gold and the corpus tools ask of a parse; no engine links it"
 
 [features]
-default = ["ocr", "ppdoc"]
+default = ["ocr"]
 ocr = ["legalpdf/ocr"]
-ppdoc = ["legalpdf/ppdoc"]
 
 [dependencies]
 legalpdf = { package = "legal-pdf-parser", path = "..", features = ["full", "binding-types"] }

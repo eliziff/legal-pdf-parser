@@ -24,17 +24,41 @@ pub mod judgment;
 pub use judgment::*;
 pub mod outline;
 pub mod write;
+pub(crate) mod frontmatter;
+pub(crate) mod headings;
+pub(crate) mod lists_quotes;
+pub(crate) mod notes_detect;
+pub(crate) mod notes_linking;
+pub(crate) mod notes_post;
+pub(crate) mod post_passes;
+pub(crate) mod tables_post;
+pub(crate) mod text_hygiene;
+pub(crate) mod toc;
 pub use outline::*;
 
-/// A heading's printed number: "1.", "1.1", "I.", "(a)", "ii.", a bare "1", or a numbered word
-/// ("PART 1", "Section 1.01").
-const HEADING_MARKER: &str = r"((?i:PART|PARTIE|ARTICLE|SECTION|CHAPTER|CHAPITRE|SCHEDULE|ANNEXE|GC)\s+[0-9IVXLC]{1,6}(?:\.[0-9]{1,3})*\.?|\(?[0-9]{1,3}(?:\.[0-9]{1,3})*[.)]?|\(?[IVXLCivxlc]{1,6}[.)]|\(?[A-Za-z][.)])";
+/// A keyword heading number ("PART 1", "Section 1.01", "Recommendation 2.1", "Schedule A").
+const HEADING_KEYWORD_MARKER: &str = r"(?i:PART|PARTIE|ARTICLE|SECTION|CHAPTER|CHAPITRE|SCHEDULE|ANNEXE|RECOMMENDATION|DIVISION|SUBDIVISION|RULE|REGULATION|SUBPART|APPENDIX|GUIDELINE|PRINCIPLE|GC)\s+(?:[0-9IVXLC]{1,6}(?:\.[0-9]{1,3})*\.?|[A-Za-z]\.?)";
 
-/// A heading's printed number before its title on its line.
+/// A heading's printed number: "1.", "1.1", "I.", "(a)", "ii.", a bare "1", or a numbered word
+/// ("PART 1", "Section 1.01", "Recommendation 2.1").
+const HEADING_MARKER: &str = r"((?i:PART|PARTIE|ARTICLE|SECTION|CHAPTER|CHAPITRE|SCHEDULE|ANNEXE|RECOMMENDATION|DIVISION|SUBDIVISION|RULE|REGULATION|SUBPART|APPENDIX|GUIDELINE|PRINCIPLE|GC)\s+(?:[0-9IVXLC]{1,6}(?:\.[0-9]{1,3})*\.?|[A-Za-z]\.?)|\(?[0-9]{1,3}(?:\.[0-9]{1,3})*[.)]?|\(?[IVXLCivxlc]{1,6}[.)]|\(?[A-Za-z][.)])";
+
+/// A heading's printed number before its title on its line, or before an en/em dash ("I–Background").
 fn heading_marker_re() -> &'static Regex {
     static MARKER: OnceLock<Regex> = OnceLock::new();
     MARKER.get_or_init(|| {
-        Regex::new(&format!(r"^\s*{HEADING_MARKER}\s+\S")).expect("heading marker regex")
+        Regex::new(&format!(
+            r"^\s*(?:{HEADING_MARKER}\s+\S|([0-9]{{1,3}}(?:\.[0-9]{{1,3}})*|[IVXLCivxlc]{{1,6}}|[A-Za-z])\s*[\u{{2013}}\u{{2014}}]\s*\S)"
+        ))
+        .expect("heading marker regex")
+    })
+}
+
+/// A keyword heading number standing alone on its line ("Recommendation 2.1", "Schedule A").
+fn heading_marker_keyword_alone_re() -> &'static Regex {
+    static MARKER: OnceLock<Regex> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        Regex::new(&format!(r"^\s*({HEADING_KEYWORD_MARKER})\s*$")).expect("heading keyword regex")
     })
 }
 

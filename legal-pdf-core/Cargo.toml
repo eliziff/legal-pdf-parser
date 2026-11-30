@@ -6,6 +6,7 @@ license = "MIT"
 
 [features]
 default = []
+fs-cache = []
 ort-runtime = ["dep:ort"]
 # Drawing a PDF's pages (render.rs), for what reads their images.
 render = ["dep:hayro"]

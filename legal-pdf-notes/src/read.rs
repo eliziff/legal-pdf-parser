@@ -136,7 +136,7 @@ pub fn read(
     let mut unit = vec![false; count];
     for member in runs
         .members()
-        .filter(|member| member.counted && member.kind.is_some())
+        .filter(|member| member.counted && member.kind.is_some() && !fences.band[member.slot.index()])
     {
         let body_size = body_sizes.get(&group(member.slot)).copied().unwrap_or(0.0);
         let text = member.beside.unwrap_or(member.slot);
@@ -283,15 +283,20 @@ pub fn read(
                 let [x0, _, x1, y1] = slots.line(pages, slot).bbox;
                 let under = view.lines.iter().any(|&other| {
                     let (o, below) = (other.index(), slots.line(pages, other).bbox);
+                    let is_furniture_role = matches!(
+                        fences.role[o],
+                        Role::Furniture | Role::PageLabel | Role::LineLabel | Role::MarginalNote
+                    );
                     notes.note[o].is_none()
-                        && fences.role[o] == Role::Open
+                        && !is_furniture_role
                         && !notes.heading[o]
                         && !notes.running_head[o]
                         && below[1] >= y1 - 0.5
                         && below[0] < x1
                         && x0 < below[2]
                 });
-                if under {
+                let has_note_label = evidence.label[slot.index()].is_some();
+                if under && !has_note_label {
                     lifted.push(slot);
                 }
             }

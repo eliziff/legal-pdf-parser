@@ -71,15 +71,19 @@ impl<'a> Scores<'a> {
         }
     }
 
-    /// The pair's six codes (`docparse.tree_codes`): the outline anchors' step, the grammar state, the geometry and
-    /// style state, the marker prefixes' difference, the distance in reading order and a shared template.
-    fn codes(&self, i: usize, j: usize) -> [usize; 6] {
-        let n = &self.nodes;
+    /// Compute the six structural pair codes for `(i, j)`.
+    pub(crate) fn pair_codes(
+        nodes: &Nodes<'_>,
+        latest: &[Option<usize>],
+        i: usize,
+        j: usize,
+    ) -> [usize; 6] {
+        let n = nodes;
         let (fi, fj, vi, vj) = (n.family[i], n.family[j], n.value[i], n.value[j]);
         let same_family = fi > 0 && fi == fj;
         let numbered = vi >= 0 && vj >= 0;
         let dv = vi - vj;
-        let no_intervening = same_family && i > j && self.latest[i] == Some(j);
+        let no_intervening = same_family && i > j && latest[i] == Some(j);
         let same_section = n.section[i] == n.section[j];
         let different_family = fi > 0 && fj > 0 && fi != fj;
         let grammar = if same_family && numbered {
@@ -129,6 +133,25 @@ impl<'a> Scores<'a> {
         let steps = (n.anchors[j] - n.anchors[i] + ANCHORS - 1).clamp(0, 2 * ANCHORS - 2) as usize;
         let same = usize::from(n.templates[i] == n.templates[j]);
         [steps, grammar, geometry, prefix, distance, same]
+    }
+
+    pub(crate) fn latest_of(family: &[i64]) -> Vec<Option<usize>> {
+        let mut last = std::collections::HashMap::new();
+        family
+            .iter()
+            .enumerate()
+            .map(|(i, &fam)| {
+                let earlier = (fam > 0).then(|| last.get(&fam).copied()).flatten();
+                if fam > 0 {
+                    last.insert(fam, i);
+                }
+                earlier
+            })
+            .collect()
+    }
+
+    fn codes(&self, i: usize, j: usize) -> [usize; 6] {
+        Self::pair_codes(&self.nodes, &self.latest, i, j)
     }
 
     /// Node `i`'s parent and sibling scores for node `j`: the query-key products and the pair's biases.

@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "The PDF structure stage's tier 0's decision: on its contract, its rules and the stages it reads"
 
+[features]
+fs-cache = ["legal-pdf-core/fs-cache"]
+
 [dependencies]
 legal-pdf-core = { path = "../legal-pdf-core" }
 legal-pdf-structure-model = { path = "../legal-pdf-structure-model" }

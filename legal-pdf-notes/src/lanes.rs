@@ -790,8 +790,32 @@ fn font_role_strands(
                         labels.insert(0, label);
                     }
                 }
+                let early_sym_ref = head == Some(None)
+                    && page <= 1
+                    && run.iter().any(|line| {
+                        lines.matches_note_type(*line)
+                            && lines.text(*line).chars().any(char::is_alphabetic)
+                    })
+                    && lines
+                        .text(run[0])
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .filter(|&c| matches!(c, '*' | '\u{2020}' | '\u{2021}' | '\u{00A7}'))
+                        .is_some_and(|sym| {
+                            refs[..start].iter().any(|&pl| {
+                                let pt = lines.text(pl).trim_end();
+                                !lines.furniture(pl)
+                                    && !pt.is_empty()
+                                    && (pt.ends_with(sym)
+                                        || pt
+                                            .strip_suffix([',', '.', ';', ')'])
+                                            .is_some_and(|s| s.ends_with(sym)))
+                            })
+                        });
                 let confirmed = adjacent_note
                     || separator_anchor
+                    || early_sym_ref
                     || ((rule.is_some() || bottom_terminal)
                         && match head {
                             Some(None) => run.iter().any(|line| {

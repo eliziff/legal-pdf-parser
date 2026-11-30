@@ -77,6 +77,10 @@ fn atomic_write_with(
     result
 }
 
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with(path, |writer| writer.write_all(bytes).map_err(|source| Error::io(path, source)))
+}
+
 pub fn write_gzip_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write_with(path, |writer| {
         let mut gzip = GzBuilder::new().mtime(0).write(writer, Compression::fast());

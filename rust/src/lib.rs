@@ -8,7 +8,9 @@ mod page_map;
 mod supplied_ocr;
 
 #[cfg(feature = "pdf-lite")]
-pub use contract::{read_pdf, PdfDocument, PdfRequest, PdfSummary};
+pub use contract::{parse_pdf_in_memory, read_pdf, PdfDocument, PdfRequest, PdfSummary};
+#[cfg(feature = "pdf-lite")]
+pub use legal_pdf_core::{CacheKind, NoopCache, ParseCache};
 #[cfg(feature = "pdf-lite")]
 pub use engine::{pages_needing_ocr, pdf_cache_key};
 /// Recognized pages so far, and pages to recognize, as recognition proceeds.
@@ -28,9 +30,12 @@ pub use legal_pdf_core::render::page_images;
 #[cfg(feature = "pdf-lite")]
 #[doc(hidden)]
 pub use engine::{corpus_structure, derive_document, kept_extraction, prepared_path, CachedExtraction, EXTRACTION_CACHE_SCHEMA};
+#[cfg(feature = "fs-cache")]
+#[doc(hidden)]
+pub use legal_pdf_core::{read_gzip_packed, write_gzip_packed};
 #[cfg(feature = "pdf-lite")]
 #[doc(hidden)]
-pub use legal_pdf_core::{read_gzip_packed, unpack, write_gzip_packed};
+pub use legal_pdf_core::unpack;
 #[cfg(feature = "ocr")]
 #[doc(hidden)]
 pub use engine::{recognized_extraction, Providers};
@@ -40,10 +45,13 @@ pub use legal_pdf_extraction_processor::ExtractedPdf;
 #[cfg(feature = "pdf-lite")]
 #[doc(hidden)]
 pub use legal_pdf_structure::{stream_of, REGIONS};
-#[cfg(feature = "pdf")]
+#[cfg(feature = "doc")]
 #[doc(hidden)]
 // A document's dump entry and the resume of the parses it keeps (the structure gold's grade).
-pub use legal_pdf_structure::{doc_vocabulary, tensors, Entry, Keep, PARSE_VERSION};
+pub use legal_pdf_structure::{doc_vocabulary, tensors, Entry, Keep};
+#[cfg(feature = "pdf-lite")]
+#[doc(hidden)]
+pub use legal_pdf_structure::STRUCTURE_VERSION;
 #[cfg(feature = "pdf-lite")]
 #[doc(hidden)]
 pub use legal_pdf_core::model::*;
@@ -57,5 +65,3 @@ pub use legal_pdf_support::{
     brief_occurrence_pages, BriefOccurrence, BriefUnit, PassageGeometry, PassageLine, PassageTarget, PlacedPassage, PdfLookupPage, PdfLookupRequest, PdfLookupStatus,
     PdfLookupUnit, PdfStructureLookup,
 };
-#[cfg(feature = "ppdoc")]
-pub use legal_pdf_support::{PPDocDetection, PPDocLayout, PPDocOptions};

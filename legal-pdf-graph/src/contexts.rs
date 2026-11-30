@@ -127,7 +127,9 @@ pub fn outline_contexts(
         .map(|node| {
             if node.kind == NodeKind::Heading {
                 node.role = Some(PrimaryRole::Heading);
-                node.heading_range = (node.ranges.len() == 1).then_some(node.range);
+                node.heading_range =
+                    (!node.ranges.is_empty() && node.range.start < node.range.end)
+                        .then_some(node.range);
             } else if matches!(
                 node.kind,
                 NodeKind::Paragraph | NodeKind::ListItem | NodeKind::Prose

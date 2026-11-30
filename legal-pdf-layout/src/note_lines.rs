@@ -108,15 +108,37 @@ pub fn order_note_lines(
         }
     }
     let columns = note_column_model(lines, note, items, number);
-    let right = |slot: &usize| {
-        columns.kind == ColumnKind::Two && line_center_x(&lines[*slot]) >= columns.split_x
-    };
+    if columns.kind != ColumnKind::Two {
+        read_rows(lines, rows, note, |slot| tops[&slot]);
+        return;
+    }
+    let right = |slot: &usize| lines[*slot].bbox[0] >= columns.split_x - 2.0;
     let (mut left_column, mut right_column): (Vec<usize>, Vec<usize>) =
         note.iter().copied().partition(|slot| !right(slot));
     read_rows(lines, rows, &mut left_column, |slot| tops[&slot]);
     read_rows(lines, rows, &mut right_column, |slot| tops[&slot]);
     left_column.extend(right_column);
-    *note = left_column;
+    let mut single_column = note.clone();
+    read_rows(lines, rows, &mut single_column, |slot| tops[&slot]);
+    let count_num_inversions = |ord: &[usize]| -> usize {
+        let nums: Vec<u32> = ord
+            .iter()
+            .filter_map(|&slot| {
+                let t = lines[slot].text.trim();
+                let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() || digits.len() > 3 {
+                    return None;
+                }
+                digits.parse::<u32>().ok().filter(|&n| (1..=999).contains(&n))
+            })
+            .collect();
+        nums.windows(2).filter(|w| w[1] < w[0]).count()
+    };
+    if count_num_inversions(&single_column) < count_num_inversions(&left_column) {
+        *note = single_column;
+    } else {
+        *note = left_column;
+    }
 }
 
 /// A page's body and note band (slots of `lines`) read together: on a page of two columns, each

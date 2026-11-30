@@ -628,7 +628,12 @@ pub fn ladder(decision: &mut Decision, pages: &[Page],
     };
     let shaped = counted.iter().all(|member| {
         let title = title_line(member);
+        let bare_marker_only = member.text.is_none()
+            && (evidence.marker[member.slot.index()].is_some_and(|m| m.only)
+                || crate::pdf_rules::headings::rules::bare_number(text(title))
+                || !text(title).chars().any(char::is_alphanumeric));
         member.title_shaped
+            && !bare_marker_only
             && !member.carries_prose
             && crate::find::open(decision, member.slot)
             && !listed(text(title))
@@ -930,11 +935,19 @@ pub fn margin_caption(decision: &Decision, pages: &[Page],
     caption
 }
 
-/// The document's title, in each context outside a quotation: the first heading after its
-/// court's header and its parties and before its body opens (its first full line of prose), a
-/// layout model's title among them where no rule but the residual's read the line, where the model labels it so or
-/// it is set as titles are (centred in capitals or larger type, or larger in mixed case). An anchored heading is
-/// none. The title's unit is the title's.
+/// Lines that clearly name authors or attribution rather than a document title.
+fn looks_like_author_byline_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with(['*', '\u{2020}', '\u{2021}']) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("by ") || lower.starts_with("par ")
+}
+
 /// The document's title, in each context outside a quotation: the first heading after its
 /// court's header and its parties and before its body opens (its first full line of prose), a
 /// layout model's title among them where no rule but the residual's read the line, where the model labels it so or
@@ -965,6 +978,10 @@ pub fn title(decision: &mut Decision, pages: &[Page],
             .rposition(|&slot| evidence.words[slot.index()] & (WORD_PARTY | WORD_FIELD) != 0)
             .map_or(0, |at| at + 1);
         for (k, &slot) in before.iter().enumerate().skip(parties) {
+            // Document titles only appear near the start of the PDF (at most after 1-2 cover pages).
+            if slots.page(slot) > 2 {
+                continue;
+            }
             let at = slot.index();
             let cue = evidence.tag[at] == SourceTag::Title;
             let unsettled = matches!(decision.line(at).rule, Rule::Body | Rule::Residual);
@@ -972,6 +989,11 @@ pub fn title(decision: &mut Decision, pages: &[Page],
                 continue;
             }
             let line = slots.line(pages, slot);
+            if evidence.words[at] & WORD_AUTHOR != 0
+                || looks_like_author_byline_line(line.text.trim())
+            {
+                continue;
+            }
             let measure = measure(slot);
             let centred = centred(pages, slots, slot)
                 && line.bbox[2] - line.bbox[0] < 0.8 * (measure.right - measure.left);
@@ -981,12 +1003,25 @@ pub fn title(decision: &mut Decision, pages: &[Page],
             let set = cue
                 || evidence.title_shaped[at]
                     && (centred && (caps || larger) || larger && !caps);
+            let low_t = line.text.trim().to_ascii_lowercase();
+            if slots.page(slot) >= 1
+                && (low_t == "introduction"
+                    || low_t.starts_with("i. introduction")
+                    || low_t.starts_with("1. introduction")
+                    || low_t.starts_with("i. ")
+                    || low_t.starts_with("ii. "))
+            {
+                continue;
+            }
             if set && decision.line(at).rule != Rule::Anchor {
                 let wrapped = before[k + 1..]
                     .iter()
                     .take_while(|next| {
-                        decision.line(next.index()).joined
-                            && decision.line(next.index()).role == Role::Heading
+                        let next_at = next.index();
+                        decision.line(next_at).joined
+                            && decision.line(next_at).role == Role::Heading
+                            && evidence.words[next_at] & WORD_AUTHOR == 0
+                            && !looks_like_author_byline_line(slots.line(pages, **next).text.trim())
                     })
                     .count();
                 // A title has no heading's level.
@@ -995,8 +1030,17 @@ pub fn title(decision: &mut Decision, pages: &[Page],
                     (line.role, line.rule, line.level, line.region) =
                         (Role::Title, Rule::Title, 0, TITLE);
                 }
+                let p_low = line.text.trim().to_ascii_lowercase();
+                let is_cover_masthead = slots.page(slot) == 0
+                    && (p_low.contains("journal")
+                        || p_low.contains("law review")
+                        || p_low.contains("revue de droit")
+                        || opens.is_some_and(|o| slots.page(lines[o]) > 0));
+                if is_cover_masthead {
+                    continue;
+                }
+                break;
             }
-            break;
         }
     }
 }
@@ -1087,5 +1131,20 @@ fn grammar_rank(grammar: CandidateGrammar) -> u8 {
         CandidateGrammar::Numeric => 0,
         CandidateGrammar::Hierarchy => 1,
         CandidateGrammar::Enumerator => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_author_byline_line;
+
+    #[test]
+    fn recognizes_author_bylines_and_allows_titles() {
+        assert!(looks_like_author_byline_line("Vanessa MacDonnell*"));
+        assert!(looks_like_author_byline_line("SAAMBAVI MANO\u{2020}"));
+        assert!(looks_like_author_byline_line("By Jane Doe"));
+        assert!(looks_like_author_byline_line("par Jean Untel"));
+        assert!(!looks_like_author_byline_line("Constitutional Remedies in Canada"));
+        assert!(!looks_like_author_byline_line("By-Laws and Municipal Powers"));
     }
 }

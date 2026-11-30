@@ -16,20 +16,24 @@ legal-pdf-evidence = { path = "../legal-pdf-evidence" }
 legal-pdf-fences = { path = "../legal-pdf-fences" }
 legal-pdf-decide = { path = "../legal-pdf-decide" }
 legal-pdf-machine = { path = "../legal-pdf-machine" }
-legal-pdf-doc = { path = "../legal-pdf-doc" }
+legal-pdf-doc = { path = "../legal-pdf-doc", optional = true }
 legal-pdf-runs = { path = "../legal-pdf-runs" }
 legal-pdf-pages = { path = "../legal-pdf-pages" }
+legal-pdf-tables = { path = "../legal-pdf-tables", optional = true }
 legal-structure-model = { workspace = true }
 legal-structure = { workspace = true, default-features = false, features = ["structure-inference"] }
 pdf-inspector = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 # A parse kept in the dump (`doc::Entry`'s `parse`), read back whole.
-rmp-serde = "1.3"
+rmp-serde = { version = "1.3", optional = true }
 # The DOC reader's text model (doc/reader.rs): Hugging Face's tokenizer, its regular expressions in Rust.
 
 [features]
+fs-cache = ["legal-pdf-core/fs-cache", "legal-pdf-decide/fs-cache"]
 # Tier 1's pure-Rust Detect-Order-Construct stages (`doc`).
-encoder = ["legal-pdf-doc/encoder"]
+encoder = ["dep:legal-pdf-doc", "legal-pdf-doc/encoder", "dep:rmp-serde"]
+# Neural 2D table structure recognition (`SLANet_plus` ONNX) over DOC `TABLE` crops.
+slanet = ["dep:legal-pdf-tables", "legal-pdf-tables/slanet", "legal-pdf-core/render"]
 
 # Unit tests run the structure engine, which programs supply at run time.
 [dev-dependencies]

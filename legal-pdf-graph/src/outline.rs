@@ -10,6 +10,7 @@ pub type OutlineContext = (String, Option<String>, Option<String>);
 
 #[derive(Clone, Copy)]
 enum Region {
+    Title,
     Heading,
     Text,
     UnderHeading,
@@ -45,7 +46,6 @@ fn outline_region(node: &StructureNode, container: Option<NodeKind>) -> Option<R
         node.role,
         Some(
             PrimaryRole::Caption
-                | PrimaryRole::Title
                 | PrimaryRole::Headnote
                 | PrimaryRole::Judges
                 | PrimaryRole::Counsel
@@ -59,6 +59,8 @@ fn outline_region(node: &StructureNode, container: Option<NodeKind>) -> Option<R
             Region::UnderHeading
         } else if node.role == Some(PrimaryRole::Heading) || node.kind == NodeKind::Heading {
             Region::Heading
+        } else if node.role == Some(PrimaryRole::Title) {
+            Region::Title
         } else if node.kind == NodeKind::Quote {
             Region::Quote
         } else if front {
@@ -231,6 +233,11 @@ pub fn assemble_outline(
                 outline.open.push((depth, index, false, numbered));
                 parent
             }
+            Region::Title => {
+                outline.headings.clear();
+                outline.open.clear();
+                None
+            }
             Region::Heading => {
                 let level = nodes[index]
                     .line_ids
@@ -263,7 +270,7 @@ pub fn assemble_outline(
         outline.seen.push((index, matches!(region, Region::Heading)));
         outline.previous = Some(index);
         outline.quoting = match region {
-            Region::Heading => None,
+            Region::Title | Region::Heading => None,
             Region::Text | Region::ListItem => Some(index),
             Region::UnderHeading | Region::Quote => outline.quoting,
         };
@@ -324,5 +331,56 @@ pub fn assemble_outline(
     if held.is_empty() {
         break;
     }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assemble_outline;
+    use legal_structure_model::{Derivation, NodeKind, PrimaryRole, ScalarRange, StructureNode};
+
+    #[test]
+    fn title_never_nests_under_preceding_cover_heading() {
+        let mut h = StructureNode::new(
+            "u-cover-h".to_owned(),
+            NodeKind::Heading,
+            ScalarRange { start: 0, end: 20 },
+            "test",
+            Derivation::Heuristic,
+            None,
+        );
+        h.line_ids = vec!["l1".to_owned()];
+        h.parent_id = Some("stale".to_owned());
+
+        let mut t = StructureNode::new(
+            "u-title".to_owned(),
+            NodeKind::Prose,
+            ScalarRange { start: 21, end: 60 },
+            "test",
+            Derivation::Native,
+            None,
+        );
+        t.role = Some(PrimaryRole::Title);
+        t.parent_id = Some("u-cover-h".to_owned());
+
+        let mut body_h = StructureNode::new(
+            "u-body-h".to_owned(),
+            NodeKind::Heading,
+            ScalarRange { start: 61, end: 75 },
+            "test",
+            Derivation::Heuristic,
+            None,
+        );
+        body_h.line_ids = vec!["l3".to_owned()];
+
+        let mut nodes = vec![h, t, body_h];
+        let contexts = vec![
+            ("doc".to_owned(), None, None),
+            ("doc".to_owned(), None, None),
+            ("doc".to_owned(), None, None),
+        ];
+        assemble_outline(&mut nodes, &contexts, &|_| Some(1), &|_| None, &|_| false, &|_| None);
+        assert_eq!(nodes[1].parent_id, None);
+        assert_eq!(nodes[2].parent_id, None);
     }
 }

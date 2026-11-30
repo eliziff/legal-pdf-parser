@@ -7,8 +7,6 @@ use legalpdf::{corpus_structure, derive_document, kept_extraction, prepared_path
     ExtractedPdf, PdfDocument, Result, Error, EXTRACTION_CACHE_SCHEMA};
 #[cfg(feature = "ocr")]
 use legalpdf::{recognized_extraction, OcrOptions, OcrProvider, PdfRequest, Providers};
-#[cfg(feature = "ppdoc")]
-use legalpdf::{PPDocLayout, PPDocOptions};
 use legal_pdf_structure::StructureOutput;
 use legal_structure_model::{serialization_sha256, DocumentStructure, ScalarText};
 use serde_json::{json, Value};
@@ -19,9 +17,8 @@ use std::path::{Path, PathBuf};
 /// The structure gold's inputs: `pdf`'s pages exactly as a parse of this build feeds its structure
 /// stage (`recognized_extraction`), cached under `cache_dir` as a parse caches them. Recognition is
 /// Indra's where LEGALPDF_INDRA_MODEL_PACK and LEGALPDF_ONNXRUNTIME name it, through the product's
-/// recognition cache (a page read before by the same OCR code is not read again); the layout model
-/// PP-DocLayout's where LEGALPDF_PPDOC_MODEL_PACK names a pack. The gold is aligned to whatever
-/// lines these are, so nothing here is chosen by the gold.
+/// recognition cache (a page read before by the same OCR code is not read again). The gold is
+/// aligned to whatever lines these are, so nothing here is chosen by the gold.
 #[cfg(feature = "ocr")]
 pub fn gold_structure_inputs(pdf: &Path, source_hash: &str, cache_dir: &Path) -> Result<ExtractedPdf> {
     // Read back where kept: the PDF is read only to extract it.
@@ -34,23 +31,10 @@ pub fn gold_structure_inputs(pdf: &Path, source_hash: &str, cache_dir: &Path) ->
     options.cache_dir = Some(cache_dir.to_owned());
     // Always the recognizer (LEGALPDF_INDRA_MODEL_PACK, LEGALPDF_ONNXRUNTIME), else a failure: a scan read without one is empty pages.
     options.ocr = Some(OcrOptions::default());
-    // The product's layout model (OpenVINO), on the same pack and runtime: LEGALPDF_PPDOC_DEVICE its device.
-    #[cfg(feature = "ppdoc")]
-    {
-        options.ppdoc = std::env::var_os("LEGALPDF_PPDOC_MODEL_PACK").map(|pack| PPDocOptions {
-            model_pack: Some(PathBuf::from(&pack)),
-            runtime: std::env::var_os("LEGALPDF_OPENVINO_RUNTIME").map(PathBuf::from),
-            threads: std::env::var("LEGALPDF_PPDOC_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
-            device: std::env::var("LEGALPDF_PPDOC_DEVICE").ok(),
-            ..PPDocOptions::default()
-        });
-    }
     let ocr = options.ocr.as_ref().map(OcrProvider::prepare).transpose()?;
     let providers = Providers {
         ocr_identity: ocr.as_ref().map(|provider| (provider.name().to_owned(), provider.identity().to_owned())),
         ocr,
-        #[cfg(feature = "ppdoc")]
-        ppdoc: options.ppdoc.as_ref().map(PPDocLayout::new).transpose()?,
     };
     recognized_extraction(pdf, source_hash, &options, Some(cache_dir), providers, None, false, &identity)
 }
@@ -60,15 +44,18 @@ pub fn gold_structure_inputs(pdf: &Path, source_hash: &str, cache_dir: &Path) ->
 /// and outline from its extraction as kept under `cache_dir` (never the PDF), its entry's kept tier 0 laid over them.
 /// Each source's structure; a failure where its extraction is not kept.
 #[cfg(feature = "ocr")]
-pub fn gold_structure_resume(entries: Vec<(String, legal_pdf_structure::Entry)>, cache_dir: &Path) -> Vec<Result<StructureOutput>> {
+pub fn gold_structure_resume(
+    entries: Vec<(String, legal_pdf_structure::Entry, Option<PathBuf>)>,
+    cache_dir: &Path,
+) -> Vec<Result<StructureOutput>> {
     let identity = gold_inputs_identity();
     let mut out: Vec<Option<Result<StructureOutput>>> = Vec::with_capacity(entries.len());
     let mut present = Vec::new();
-    for (sha256, entry) in entries {
+    for (sha256, entry, pdf_path) in entries {
         match kept_extraction(&prepared_path(cache_dir, &identity, &sha256)) {
             Some(extracted) => {
                 out.push(None);
-                present.push((sha256, entry, extracted.pages, extracted.outline));
+                present.push((sha256, entry, extracted.pages, extracted.outline, pdf_path));
             }
             None => out.push(Some(Err(Error::Message(format!("{sha256}: its extraction is not kept"))))),
         }
@@ -82,7 +69,7 @@ pub fn gold_structure_resume(entries: Vec<(String, legal_pdf_structure::Entry)>,
 /// environment names. Work after extraction never re-extracts the gold; recognition is cached on
 /// its own, and a change to it that should reach the inputs bumps the version here.
 pub fn gold_inputs_identity() -> String {
-    let models = ["LEGALPDF_INDRA_MODEL_PACK", "LEGALPDF_ONNXRUNTIME", "LEGALPDF_PPDOC_MODEL_PACK"].map(|name| std::env::var(name).ok());
+    let models = ["LEGALPDF_INDRA_MODEL_PACK", "LEGALPDF_ONNXRUNTIME"].map(|name| std::env::var(name).ok());
     // v3: a scan's note labels recovered in extraction (paragraph_recovery's Family::Note).
     let identity = serialization_sha256(&("legalpdf.gold-inputs.v3", EXTRACTION_CACHE_SCHEMA, models));
     identity[..16.min(identity.len())].to_owned()

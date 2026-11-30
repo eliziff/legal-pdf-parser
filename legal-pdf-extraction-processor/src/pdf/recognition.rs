@@ -155,6 +155,25 @@ pub(crate) fn layer_reads_well(lines: &[Line]) -> bool {
     recognition_noise(lines) <= 0.025
 }
 
+/// Whether an embedded PDF text layer should be kept instead of replacing it with OCR.
+pub(crate) fn keep_native_layer(
+    layer_lines: &[Line],
+    ocr_lines: &[Line],
+    layer_words: &HashSet<String>,
+    recognized_words: &HashSet<String>,
+) -> bool {
+    let layer_noise = recognition_noise(layer_lines);
+    let ocr_noise = recognition_noise(ocr_lines);
+    if layer_noise >= 0.06 && layer_noise > ocr_noise + 0.03 {
+        return false;
+    }
+    let count = |ls: &[Line]| ls.iter().map(|line| line.text.split_whitespace().count()).sum::<usize>() as f64;
+    let (layer_count, recognized_count) = (count(layer_lines), count(ocr_lines));
+    let missing = |own: f64, other: f64| if other > 0.0 { (1.0 - own / other).max(0.0) } else { 0.0 };
+    reading_score(layer_lines, recognized_words) + missing(layer_count, recognized_count)
+        <= reading_score(ocr_lines, layer_words) + missing(recognized_count, layer_count)
+}
+
 /// How much printable text a page holds; decoding garbage is pdf-inspector's verdict, folded in
 /// where the page is assembled.
 pub(crate) fn text_quality(lines: &[Line]) -> f64 {
@@ -312,12 +331,7 @@ pub fn recognize_pdf(
             let stamped = metadata.scanned_pages.contains(&page_index)
                 && page.lines.iter().map(|line| line.bbox[2] - line.bbox[0]).sum::<f64>() < 2.0 * page.width;
             let layered = page.source == "native" && !page.lines.is_empty() && !stamped;
-            // A reading that holds fewer of the page's words than the other misses the rest of it.
-            let count = |lines: &[Line]| lines.iter().map(|line| line.text.split_whitespace().count()).sum::<usize>() as f64;
-            let (layer_count, recognized_count) = (count(&page.lines), count(&lines));
-            let missing = |own: f64, other: f64| if other > 0.0 { (1.0 - own / other).max(0.0) } else { 0.0 };
-            if layered && reading_score(&page.lines, &recognized_words) + missing(layer_count, recognized_count)
-                <= reading_score(&lines, &layer_words) + missing(recognized_count, layer_count) {
+            if layered && keep_native_layer(&page.lines, &lines, &layer_words, &recognized_words) {
                 weak_pages.remove(&page_index);
                 continue;
             }
@@ -449,5 +463,46 @@ mod tests {
         ];
         assert_eq!(recognition_noise(&lines), 0.0, "clean prose should have zero noise");
         assert!(layer_reads_well(&lines));
+    }
+
+    #[test]
+    fn keep_native_layer_rejects_garbled_layer_even_with_more_tokens() {
+        let garbled = [
+            line("sssunidees ers | (Nox) sivchpi 189: BATUTAT? mMOCMCAAAA TL"),
+            line("Whith be forufplemenG aS St ASS yusuIdO}SADpIy"),
+        ];
+        let ocr = [
+            line("The statutes of Canada apply to the appellant."),
+        ];
+        let layer_words = HashSet::from([" appellant".trim().to_owned(), "sssunidees".to_owned()]);
+        let recognized_words = HashSet::from(["statutes".to_owned(), "canada".to_owned(), "apply".to_owned(), "appellant".to_owned()]);
+        assert!(!keep_native_layer(&garbled, &ocr, &layer_words, &recognized_words));
+    }
+
+    #[test]
+    fn keep_native_layer_rejects_upside_down_garbled_layer_for_clean_ocr() {
+        let upside_down = [
+            line("YUSUIdO}SADpIy NVMAHOLVISYS H.LYON anc."),
+            line("aS St ASS mMOCMCAAAA 2Q02 41ho"),
+        ];
+        let ocr = [
+            line("Ontario Superior Court of Justice."),
+        ];
+        let layer_words = HashSet::from(["anc".to_owned()]);
+        let recognized_words = HashSet::from(["ontario".to_owned(), "superior".to_owned(), "court".to_owned(), "justice".to_owned()]);
+        assert!(!keep_native_layer(&upside_down, &ocr, &layer_words, &recognized_words));
+    }
+
+    #[test]
+    fn keep_native_layer_preserves_clean_native_prose_over_noisier_ocr() {
+        let clean = [
+            line("The court held that the statutory appeal must be dismissed."),
+        ];
+        let noisy_ocr = [
+            line("The c0urt h3ld th4t the st4tut0ry 4pp3al mu5t be d1sm1ssed."),
+        ];
+        let layer_words = HashSet::from(["court".to_owned(), "held".to_owned(), "statutory".to_owned(), "appeal".to_owned(), "dismissed".to_owned()]);
+        let recognized_words = HashSet::new();
+        assert!(keep_native_layer(&clean, &noisy_ocr, &layer_words, &recognized_words));
     }
 }

@@ -81,12 +81,23 @@ pub fn has_prior_reference<'a>(
                     .iter()
                     .any(|reference| matches_label(&reference.note_id))
                 || (label.chars().all(is_note_symbol)
-                    && line
+                    && (line
                         .text
                         .trim_end()
                         .strip_suffix(label)
                         .and_then(|before| before.chars().next_back())
-                        .is_some_and(char::is_alphanumeric)))
+                        .is_some_and(char::is_alphanumeric)
+                        || line.text.match_indices(label).any(|(pos, _)| {
+                            pos > 0
+                                && line.text[..pos]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(char::is_alphanumeric)
+                                && line.text[pos + label.len()..]
+                                    .chars()
+                                    .next()
+                                    .is_none_or(|c| !c.is_alphanumeric())
+                        }))))
     })
 }
 

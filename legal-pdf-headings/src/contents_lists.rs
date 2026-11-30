@@ -230,7 +230,7 @@ fn recurring_run(
                 .map(|&place| (r, place))
         })
         .collect();
-    let (first, last) = (landed.first()?.0, landed.last()?.0);
+    let (mut first, last) = (landed.first()?.0, landed.last()?.0);
     let between = short.iter().filter(|&&r| r >= first && r <= last).count();
     let advancing = landed.windows(2).all(|pair| pair[1].1 > pair[0].1);
     let spread = landed
@@ -238,8 +238,38 @@ fn recurring_run(
         .map(|(_, (slot, _))| slot)
         .collect::<HashSet<_>>()
         .len();
-    (landed.len() >= 6 && landed.len() * 5 >= between * 4 && advancing && spread >= 3)
-        .then_some((first, last))
+    if !(landed.len() >= 6 && landed.len() * 5 >= between * 4 && advancing && spread >= 3) {
+        return None;
+    }
+    let last_line_at = rows[last]
+        .lines
+        .iter()
+        .map(|line| views[list_slot].slot_of(line))
+        .filter_map(|slot| views[list_slot].lines.iter().position(|&s| s == slot))
+        .max()
+        .unwrap_or(0);
+    for _ in 0..2 {
+        if first == 0 {
+            break;
+        }
+        let prev = first - 1;
+        if rows[prev].text.split_whitespace().count() > 15 {
+            break;
+        }
+        let same_page_recur = recurrences
+            .get(&opening(&rows[prev].text))
+            .is_some_and(|places| {
+                places
+                    .iter()
+                    .any(|place| place.0 == list_slot && place.1 > last_line_at && opens(place))
+            });
+        if same_page_recur {
+            first = prev;
+        } else {
+            break;
+        }
+    }
+    Some((first, last))
 }
 
 /// Whether most of a list's titles recur later in the document, in order.
@@ -328,21 +358,20 @@ pub fn read(views: &[PageView], input: &ListInput) -> Lists {
                 .filter(|&r| (right(r) - column).abs() <= 0.015 * width)
                 .collect()
         });
-        let pointed: Vec<(&str, u32)> = listed
-            .iter()
-            .map(|&r| (rows[r].title.as_str(), number(r)))
-            .collect();
-        let (agreeing, checked) = if listed.is_empty() {
-            (0, 0)
-        } else {
-            agreement(&pointed, slot, views, &recurrences, input.numbers)
-        };
-        let accepted = listed.len() >= if continuing || headed { 3 } else { 4 } && {
-            let numbers: Vec<u32> = listed.iter().map(|&r| number(r)).collect();
+        let check_list = |cand: &[usize]| -> Option<(Option<usize>, bool, usize, usize)> {
+            if cand.len() < if continuing || headed { 3 } else { 4 } {
+                return None;
+            }
+            let pointed: Vec<(&str, u32)> = cand
+                .iter()
+                .map(|&r| (rows[r].title.as_str(), number(r)))
+                .collect();
+            let (agreeing, checked) = agreement(&pointed, slot, views, &recurrences, input.numbers);
+            let numbers: Vec<u32> = cand.iter().map(|&r| number(r)).collect();
             let climbing = numbers.windows(2).filter(|pair| pair[1] >= pair[0]).count();
-            let span = listed[listed.len() - 1] - listed[0] + 1;
+            let span = cand[cand.len() - 1] - cand[0] + 1;
             let bar = if continuing || headed { 0.3 } else { 0.6 };
-            let claimed = listed
+            let claimed = cand
                 .iter()
                 .filter(|&&r| {
                     rows[r]
@@ -351,17 +380,24 @@ pub fn read(views: &[PageView], input: &ListInput) -> Lists {
                         .any(|line| input.in_table[view.slot_of(line).index()])
                 })
                 .count();
-            let titles: Vec<&str> = listed.iter().map(|&r| rows[r].title.as_str()).collect();
-            // The list points where its titles are: confirmation whatever its layout.
+            let titles: Vec<&str> = cand.iter().map(|&r| rows[r].title.as_str()).collect();
             let agreed = checked >= 3 && agreeing * 2 >= checked;
-            climbing * 10 >= numbers.len().saturating_sub(1) * 7
+            let ok = climbing * 10 >= numbers.len().saturating_sub(1) * 7
                 && (agreed
-                    || listed.len() as f64 >= bar * span as f64
-                    || (listed.len() >= 6 && listed.len() as f64 >= 0.6 * bar * span as f64))
+                    || cand.len() as f64 >= bar * span as f64
+                    || (cand.len() >= 6 && cand.len() as f64 >= 0.6 * bar * span as f64))
                 && (headed
                     || agreed
-                    || claimed * 2 < listed.len()
-                    || echoed(&titles, slot, &recurrences))
+                    || claimed * 2 < cand.len()
+                    || echoed(&titles, slot, &recurrences));
+            ok.then_some((named, agreed, agreeing, checked))
+        };
+        let (accepted, listed) = if check_list(&listed).is_some() {
+            (true, listed)
+        } else if check_list(&entries).is_some() {
+            (true, entries.clone())
+        } else {
+            (false, listed)
         };
         // A list printing no locators: its titles recur later as the document's own parts, under a
         // contents title (on its first page) or six of them running together. A row's title is its

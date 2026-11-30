@@ -26,6 +26,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::rules::tables::grid::white_space;
 
+#[cfg(feature = "slanet")]
+pub mod slanet;
+
 /// Points within which rule positions coincide and rule ends meet.
 const TOLERANCE: f64 = 2.0;
 

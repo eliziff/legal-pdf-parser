@@ -214,6 +214,7 @@ pub fn read_kept(
     )],
     doc: Option<&Doc>,
 ) -> Vec<Option<Vec<Move>>> {
+    #[allow(unused_mut)]
     let mut out = vec![None; docs.len()];
     #[cfg(feature = "encoder")]
     if let Some(reader) = doc.or(settings().doc.as_ref()) {
@@ -314,6 +315,7 @@ fn map_gold_rows(gold_all: &GoldLabels, sha256: &str, ids: &[&str]) -> Vec<[i64;
 
 /// What DOC reads of a document and what its dump entry records of it, made once from the parse: its lines' texts and
 /// ids, its inputs (`Inputs`), and the gold's rows and reading ranks where the gold is given here.
+#[cfg_attr(not(feature = "encoder"), allow(dead_code))]
 struct Measured<'a> {
     texts: Vec<&'a str>,
     ids: Vec<&'a str>,

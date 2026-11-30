@@ -82,6 +82,7 @@ pub fn assemble_pdf(
         }
         !is_text || !item.text.is_empty()
     });
+    fix_font_shift_typography(&mut items);
     deduplicate_painted_text(&mut items);
     assign_renderer_layout(&mut items);
     let scanned_pages = scanned_pages(geometries, &items);
@@ -192,6 +193,170 @@ pub fn assemble_pdf(
     Ok(ExtractedPdf { pages, separators, diagnostics, outline: Vec::new(), image_regions, metadata })
 }
 
+fn rewrite_font_shift_str(text: &str, fix_u2018: bool, fix_oe: bool) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if fix_u2018
+            && c == '\u{2018}'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_alphabetic()
+            && chars[i + 1].is_ascii_lowercase()
+        {
+            out.push('\u{2019}');
+            changed = true;
+        } else if fix_oe
+            && c == '\u{0153}'
+            && i >= 2
+            && i + 2 < chars.len()
+            && chars[i - 2].is_ascii_alphanumeric()
+            && chars[i - 1] == ' '
+            && chars[i + 1] == ' '
+            && chars[i + 2].is_ascii_alphanumeric()
+        {
+            out.push('\u{2014}');
+            changed = true;
+        } else {
+            out.push(c);
+        }
+    }
+    changed.then_some(out)
+}
+
+fn fix_font_shift_typography(items: &mut [TextItem]) {
+    let mut u2018_hits = 0usize;
+    let mut oe_hits = 0usize;
+    for item in items.iter() {
+        if !matches!(&item.item_type, ItemType::Text) {
+            continue;
+        }
+        let chars: Vec<char> = item.text.chars().collect();
+        for w in chars.windows(3) {
+            if w[0].is_ascii_alphabetic() && w[1] == '\u{2018}' && w[2].is_ascii_lowercase() {
+                u2018_hits += 1;
+            }
+        }
+        for w in chars.windows(5) {
+            if w[0].is_ascii_alphanumeric()
+                && w[1] == ' '
+                && w[2] == '\u{0153}'
+                && w[3] == ' '
+                && w[4].is_ascii_alphanumeric()
+            {
+                oe_hits += 1;
+            }
+        }
+    }
+    let fix_u2018 = u2018_hits >= 3;
+    let fix_oe = oe_hits >= 2;
+    if !fix_u2018 && !fix_oe {
+        return;
+    }
+    for item in items.iter_mut() {
+        if !matches!(&item.item_type, ItemType::Text) {
+            continue;
+        }
+        if let Some(updated) = rewrite_font_shift_str(&item.text, fix_u2018, fix_oe) {
+            item.text = updated;
+        }
+        if let Some(fidelity) = item.fidelity.as_mut() {
+            if let Some(updated) = rewrite_font_shift_str(&fidelity.text, fix_u2018, fix_oe) {
+                fidelity.text = updated;
+            }
+            let len = fidelity.glyphs.len();
+            for gi in 0..len {
+                let ch = fidelity.glyphs[gi].text.as_str();
+                if fix_u2018 && ch == "\u{2018}" && gi > 0 && gi + 1 < len {
+                    let prev_ok = fidelity.glyphs[gi - 1].text.chars().last().is_some_and(|c| c.is_ascii_alphabetic());
+                    let next_ok = fidelity.glyphs[gi + 1].text.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+                    if prev_ok && next_ok {
+                        fidelity.glyphs[gi].text = "\u{2019}".to_owned();
+                    }
+                } else if fix_oe && ch == "\u{0153}" && gi >= 2 && gi + 2 < len {
+                    let p2 = fidelity.glyphs[gi - 2].text.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+                    let p1 = fidelity.glyphs[gi - 1].text == " ";
+                    let n1 = fidelity.glyphs[gi + 1].text == " ";
+                    let n2 = fidelity.glyphs[gi + 2].text.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+                    if p2 && p1 && n1 && n2 {
+                        fidelity.glyphs[gi].text = "\u{2014}".to_owned();
+                    }
+                }
+            }
+        }
+    }
+    if fix_u2018 {
+        let text_idxs: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(&item.item_type, ItemType::Text) && !item.text.is_empty())
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut patches: Vec<(usize, bool, bool)> = Vec::new();
+        for (pos, &idx) in text_idxs.iter().enumerate() {
+            let item = &items[idx];
+            let prev_alpha = pos > 0
+                && items[text_idxs[pos - 1]].page == item.page
+                && items[text_idxs[pos - 1]]
+                    .text
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+            let next_lower = pos + 1 < text_idxs.len()
+                && items[text_idxs[pos + 1]].page == item.page
+                && items[text_idxs[pos + 1]]
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase());
+            let head = item.text == "\u{2018}" && prev_alpha && next_lower
+                || (item.text.starts_with('\u{2018}')
+                    && prev_alpha
+                    && item.text.chars().nth(1).is_some_and(|c| c.is_ascii_lowercase()));
+            let tail = item.text != "\u{2018}"
+                && item.text.ends_with('\u{2018}')
+                && next_lower
+                && item
+                    .text
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+            if head || tail {
+                patches.push((idx, head, tail));
+            }
+        }
+        for (idx, head, tail) in patches {
+            let item = &mut items[idx];
+            let replace_ends = |s: &mut String| {
+                if head && s.starts_with('\u{2018}') {
+                    let rest = &s['\u{2018}'.len_utf8()..];
+                    *s = format!("\u{2019}{rest}");
+                }
+                if tail && s.ends_with('\u{2018}') {
+                    let prefix_len = s.len() - '\u{2018}'.len_utf8();
+                    s.replace_range(prefix_len.., "\u{2019}");
+                }
+            };
+            replace_ends(&mut item.text);
+            if let Some(fidelity) = item.fidelity.as_mut() {
+                replace_ends(&mut fidelity.text);
+                if head {
+                    if let Some(first) = fidelity.glyphs.first_mut().filter(|g| g.text == "\u{2018}") {
+                        first.text = "\u{2019}".to_owned();
+                    }
+                }
+                if tail {
+                    if let Some(last) = fidelity.glyphs.last_mut().filter(|g| g.text == "\u{2018}") {
+                        last.text = "\u{2019}".to_owned();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether an entire scanned PDF's invisible text layer should be distrusted because at least a
 /// quarter of its layered pages already fail the per-page quality check.
 pub(crate) fn should_distrust_layer(total_layer_pages: usize, failed_layer_pages: usize) -> bool {
@@ -200,7 +365,39 @@ pub(crate) fn should_distrust_layer(total_layer_pages: usize, failed_layer_pages
 
 #[cfg(test)]
 mod tests {
-    use super::should_distrust_layer;
+    use super::{fix_font_shift_typography, should_distrust_layer};
+    use pdf_inspector::types::{ItemType, TextItem};
+
+    fn make_text_item(text: &str) -> TextItem {
+        TextItem {
+            text: text.to_owned(),
+            x: 72.0,
+            y: 700.0,
+            width: 100.0,
+            height: 10.0,
+            rotation: 0.0,
+            advance_known: true,
+            font: "Times".to_owned(),
+            font_tag: String::new(),
+            legacy_symbol_rewrite: false,
+            font_size: 10.0,
+            page: 1,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            fidelity: None,
+            item_type: ItemType::Text,
+            mcid: None,
+            baseline_shift: 0.0,
+        }
+    }
 
     #[test]
     fn layer_distrust_requires_quarter_of_layered_pages_to_fail() {
@@ -208,5 +405,31 @@ mod tests {
         assert!(!should_distrust_layer(20, 1));
         assert!(should_distrust_layer(6, 2));
         assert!(should_distrust_layer(2, 1));
+    }
+
+    #[test]
+    fn fix_font_shift_typography_requires_doc_thresholds() {
+        let mut low = vec![make_text_item("It\u{2018}s A \u{0153} B c\u{0153}d")];
+        fix_font_shift_typography(&mut low);
+        assert_eq!(low[0].text, "It\u{2018}s A \u{0153} B c\u{0153}d");
+
+        let mut high = vec![
+            make_text_item("It\u{2018}s Canada\u{2018}s we\u{2018}ve 1 \u{0153} Title 2 \u{0153} Next and s\u{0153}ur"),
+            make_text_item("We"),
+            make_text_item("\u{2018}ve"),
+            make_text_item("It\u{2018}"),
+            make_text_item("s"),
+            make_text_item("can"),
+            make_text_item("\u{2018}"),
+            make_text_item("t"),
+        ];
+        fix_font_shift_typography(&mut high);
+        assert_eq!(
+            high[0].text,
+            "It\u{2019}s Canada\u{2019}s we\u{2019}ve 1 \u{2014} Title 2 \u{2014} Next and s\u{0153}ur"
+        );
+        assert_eq!(high[2].text, "\u{2019}ve");
+        assert_eq!(high[3].text, "It\u{2019}");
+        assert_eq!(high[6].text, "\u{2019}");
     }
 }

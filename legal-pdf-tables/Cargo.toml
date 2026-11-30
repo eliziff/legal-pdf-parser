@@ -5,8 +5,13 @@ edition = "2021"
 license = "MIT"
 description = "The PDF structure stage's a page's tables: on its contract, its rules and the stages it reads"
 
+[features]
+default = []
+slanet = ["dep:ort", "legal-pdf-core/ort-runtime", "legal-pdf-core/render"]
+
 [dependencies]
 legal-pdf-core = { path = "../legal-pdf-core" }
 legal-pdf-structure-model = { path = "../legal-pdf-structure-model" }
 legal-pdf-rules = { path = "../legal-pdf-rules" }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"], optional = true }
 pdf-inspector = { workspace = true }

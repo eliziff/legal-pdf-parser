@@ -35,7 +35,7 @@ use legal_pdf_core::model::{Line, Page, PdfOutlineEntry};
 use legal_pdf_core::profile::tally;
 use legal_pdf_core::{dominant_face, regex, CitationSpan, ITALIC};
 use legal_pdf_core::{flag_share, median};
-use legal_structure_model::text::{is_note_symbol, label_prefix, normalize_label};
+use legal_structure_model::text::{is_note_symbol, label_prefix, normalize_decimal_digit, normalize_label};
 use regex::Regex;
 use std::collections::HashMap;
 
@@ -290,10 +290,17 @@ fn lexicon(line: &Line, readings: &[MarkerReading]) -> u32 {
     ])
 }
 
-/// Figures run on after a word's punctuation: "licensing.59", "Act;12". A decimal ("59.5") and a
-/// one-letter abbreviation's number ("p.12") are none.
+/// Figures run on after a word's punctuation: "licensing.59", "Act;12", closing quotes
+/// "Law.”1", 4-digit year + dot + call "2006.27", or word + call + punct "Constitution7,".
+/// A decimal ("59.5") and a one-letter abbreviation's number ("p.12") are none.
 fn glued_re() -> &'static Regex {
-    regex!(r"\p{L}{2}[.,;:)\]\u{201d}\u{2019}](\d{1,3})(?:\s|$)")
+    regex!(r#"(?:\p{L}{2}[.,;:!?)\]"'\u{201d}\u{2019}\u{bb}]{1,4}|(?:1[89]|20)\d{2}[.,\u{201d}\u{2019}"')]+)(\d{1,3})(?:[\p{Lu}\s\u{2014}\u{2013}\-:(\[\u{201c}\u{2018}]|$)|\p{L}{3,}(\d{1,3})[.,;!?)\]"'\u{201d}\u{2019}\u{2014}\u{2013}\-:(\[](?:\s|$)"#)
+}
+
+/// Unicode superscript digit runs used as footnote calls after words, punctuation, or whitespace,
+/// excluding 2-letter measurement abbreviations (`km²`, `cm²`, `ft²`).
+fn unicode_superscript_re() -> &'static Regex {
+    regex!(r#"(?:\p{L}{2}|[.,;:!?)\]"'\u{201d}\u{2019}\u{bb}\s])([\u{00b2}\u{00b3}\u{00b9}\u{2070}\u{2074}-\u{2079}]{1,3})(?:[\s\u{2014}\u{2013}\-:.,;!?)\]"'\u{201d}\u{2019}\u{201c}\u{2018}]|$)"#)
 }
 
 /// A line's spans of figures or note symbols set as references, its type set at `size`: each span's
@@ -305,10 +312,14 @@ pub fn reference_marks(line: &Line, size: f64) -> impl Iterator<Item = (&str, u8
         if text.is_empty()
             || !text
                 .chars()
-                .all(|c| c.is_ascii_digit() || is_note_symbol(c))
+                .all(|c| normalize_decimal_digit(c).is_some() || is_note_symbol(c))
         {
             None
-        } else if span.superscript {
+        } else if span.superscript
+            || text
+                .chars()
+                .any(|c| !c.is_ascii_digit() && normalize_decimal_digit(c).is_some())
+        {
             Some((text, REFERENCE_SUPERSCRIPT))
         } else if (size > 0.0 && span.size > 0.0 && span.size * 1.25 <= size)
             || (height > 0.0 && span.bbox[3] <= line.bbox[3] - 0.25 * height)
@@ -335,7 +346,8 @@ pub struct References {
 /// from the text. Its tokens are how its marks are set, whether it holds a detached reference and figures glued to a
 /// word (`REFERENCE_*`), its type set at `size`.
 pub fn references(line: &Line, size: f64) -> References {
-    let value = |text: &str| text.trim().parse().unwrap_or(0);
+    let is_digit = |c: char| normalize_decimal_digit(c).is_some();
+    let value = |text: &str| normalize_label(text).parse().unwrap_or(0);
     let chars: Vec<char> = line.text.chars().collect();
     let (marks, set): (Vec<&str>, Vec<u8>) = reference_marks(line, size).unzip();
     let mut tokens = set.into_iter().fold(0, |found, set| found | set);
@@ -358,26 +370,44 @@ pub fn references(line: &Line, size: f64) -> References {
             match found.last_mut() {
                 Some(last)
                     if last.2 == at as u32
-                        && trimmed.chars().all(|c| c.is_ascii_digit())
+                        && trimmed.chars().all(is_digit)
                         && chars[last.1 as usize..last.2 as usize]
                             .iter()
-                            .all(char::is_ascii_digit) =>
+                            .copied()
+                            .all(is_digit) =>
                 {
                     last.2 = cursor as u32;
-                    last.0 = chars[last.1 as usize..last.2 as usize]
-                        .iter()
-                        .collect::<String>()
-                        .parse()
-                        .unwrap_or(0);
+                    let combined: String = chars[last.1 as usize..last.2 as usize].iter().collect();
+                    last.0 = value(&combined);
                 }
                 _ => found.push((value(trimmed), at as u32, cursor as u32)),
             }
         }
     }
     // Figures run on after a word's punctuation ("count.12 This", "Act;3"), where no span sets them apart.
-    let run_on = |pattern: &Regex, found: &mut Vec<(u32, u32, u32)>| {
+    let run_on = |pattern: &Regex, found: &mut Vec<(u32, u32, u32)>, skip_units: bool| {
         let mut any = false;
-        for found_at in pattern.captures_iter(&line.text).filter_map(|c| c.get(1)) {
+        for found_at in pattern
+            .captures_iter(&line.text)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        {
+            if skip_units {
+                let prefix_chars: String = line.text[..found_at.start()]
+                    .chars()
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let low = prefix_chars.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "km" | "cm" | "mm" | "dm" | "nm" | "um" | "sq" | "ft" | "yd" | "mi" | "in"
+                ) {
+                    continue;
+                }
+            }
             any = true;
             let start = line.text[..found_at.start()].chars().count() as u32;
             let end = start + found_at.as_str().chars().count() as u32;
@@ -387,8 +417,11 @@ pub fn references(line: &Line, size: f64) -> References {
         }
         any
     };
-    if run_on(glued_re(), &mut found) {
+    if run_on(glued_re(), &mut found, false) {
         tokens |= REFERENCE_GLUED;
+    }
+    if run_on(unicode_superscript_re(), &mut found, true) {
+        tokens |= REFERENCE_SUPERSCRIPT;
     }
     let calls = found.clone();
     // Recognition sets a raised mark on the line's own run of text: figures run straight on from a word or its
@@ -402,6 +435,7 @@ pub fn references(line: &Line, size: f64) -> References {
         run_on(
             regex!(r"[\p{L}.,;:)\]\u{201d}\u{2019}\u{bb}](\d{1,3})(?:[\s.,;:)]|$)"),
             &mut found,
+            false,
         );
     }
     // A detached reference stands where it says, its blank edges trimmed.
@@ -493,8 +527,22 @@ pub fn note_label(page: &Page, slot: usize) -> Option<NoteLabel> {
                     .take(3)
                     .take_while(char::is_ascii_digit)
                     .count();
-                let next = line.text[lead + figures..].chars().next()?;
-                if figures == 0 || !(next.is_uppercase() || "\u{201c}\u{2018}\"'".contains(next)) {
+                let after = &line.text[lead + figures..];
+                let next = after.chars().next()?;
+                let bracket_ok = next == '[' && !after[1..].bytes().take(4).all(|b| b.is_ascii_digit());
+                let paren_date_or_upper = next == '('
+                    && after[1..].chars().next().is_some_and(|c| {
+                        c.is_uppercase()
+                            || "\u{201c}\u{2018}\"'".contains(c)
+                            || (c.is_ascii_digit()
+                                && after[1..].split(')').next().is_some_and(|inner| inner.contains(' ')))
+                    });
+                if figures == 0
+                    || !(next.is_uppercase()
+                        || "\u{201c}\u{2018}\"'".contains(next)
+                        || bracket_ok
+                        || paren_date_or_upper)
+                {
                     return None;
                 }
                 (
@@ -534,8 +582,16 @@ pub fn note_label(page: &Page, slot: usize) -> Option<NoteLabel> {
             !raised && reference_wrapped_onto(&page.lines, slot),
         ),
     ]);
+    let val = normalize_label(&prefix.label).parse().unwrap_or(0);
+    let after_char = line.text.chars().nth(prefix.end);
+    if val > 0 && matches!(after_char, Some(':' | '-' | '\u{2013}' | '\u{2014}' | '/')) {
+        return None;
+    }
+    if line.text.contains("...") || line.text.contains(". . .") {
+        return None;
+    }
     Some(NoteLabel {
-        value: normalize_label(&prefix.label).parse().unwrap_or(0),
+        value: val,
         end: prefix.end.min(usize::from(u16::MAX)) as u16,
         size: label_size as f32,
         raised,
@@ -993,4 +1049,59 @@ pub fn reread(
         }
     }
     evidence.families = families.names;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glued_re;
+
+    #[test]
+    fn glued_re_matches_quote_and_punct_calls_without_abbrevs_or_decimals() {
+        let re = glued_re();
+        let cap = |s: &str| -> Vec<String> {
+            re.captures_iter(s)
+                .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+                .collect()
+        };
+        assert_eq!(cap("Law.\u{201d}1 Webber"), vec!["1"]);
+        assert_eq!(cap("reasoning.\u{201d}2 Because"), vec!["2"]);
+        assert_eq!(cap("law.\u{201d}12 Webber"), vec!["12"]);
+        assert_eq!(cap("case).\"5 Next"), vec!["5"]);
+        assert!(cap("See p.12 for details and 59.5 percent.").is_empty());
+    }
+
+    #[test]
+    fn references_detect_unicode_superscript_footnote_marks_and_skip_units() {
+        use super::{references, REFERENCE_SUPERSCRIPT};
+        use legal_pdf_core::model::{Line, Span};
+        let mk_span = |text: &str, end: usize| Span {
+            mcid: None,
+            structure_role: None,
+            id: String::new(),
+            text: text.to_owned(),
+            bbox: [0.0; 4],
+            font: String::new(),
+            size: 12.0,
+            flags: 0,
+            superscript: false,
+            start: 0,
+            end,
+        };
+        let mut line = Line {
+            text: "See the Act² and 25 km² of land.".to_owned(),
+            size: 12.0,
+            spans: vec![mk_span("See the Act² and 25 km² of land.", 32)],
+            ..Line::default()
+        };
+        let r = references(&line, 12.0);
+        assert_ne!(r.tokens & REFERENCE_SUPERSCRIPT, 0);
+        assert_eq!(r.marks, vec![(2, 11, 12)]);
+        assert_eq!(r.calls, vec![(2, 11, 12)]);
+
+        line.spans = vec![mk_span("Law", 3), mk_span("¹²", 5)];
+        line.text = "Law¹²".to_owned();
+        let r2 = references(&line, 12.0);
+        assert_ne!(r2.tokens & REFERENCE_SUPERSCRIPT, 0);
+        assert_eq!(r2.marks, vec![(12, 3, 5)]);
+    }
 }

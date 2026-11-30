@@ -49,12 +49,12 @@ pub fn columns_of(
         })
         .collect();
     let [left, right, ..] = regions.as_slice() else {
-        return ColumnModel {
+        return gutter_two_column(&members).unwrap_or(ColumnModel {
             kind: ColumnKind::Single,
             split_x: 0.0,
             left_count: 0,
             right_count: 0,
-        };
+        });
     };
     let split_x = f64::from(left.x_max + right.x_min) / 2.0;
     let left_count = members
@@ -62,9 +62,34 @@ pub fn columns_of(
         .filter(|line| line_center_x(line) < split_x)
         .count();
     let (left_width, right_width) = (left.x_max - left.x_min, right.x_max - right.x_min);
+    let mut left_y0 = f64::INFINITY;
+    let mut left_y1 = f64::NEG_INFINITY;
+    let mut right_y0 = f64::INFINITY;
+    let mut right_y1 = f64::NEG_INFINITY;
+    let (mut edge_left, mut edge_right, mut crossing_n) = (0usize, 0usize, 0usize);
+    for line in &members {
+        if !has_valid_bbox(line) {
+            continue;
+        }
+        if line.bbox[2] <= split_x {
+            edge_left += 1;
+            left_y0 = left_y0.min(line.bbox[1]);
+            left_y1 = left_y1.max(line.bbox[3]);
+        } else if line.bbox[0] >= split_x {
+            edge_right += 1;
+            right_y0 = right_y0.min(line.bbox[1]);
+            right_y1 = right_y1.max(line.bbox[3]);
+        } else {
+            crossing_n += 1;
+        }
+    }
+    let true_two_col = edge_left >= 3
+        && edge_right >= 3
+        && left_y1.min(right_y1) > left_y0.max(right_y0)
+        && crossing_n * 4 <= members.len();
     let kind = if regions.len() > 2 {
         ColumnKind::Multi
-    } else if left_width.min(right_width) >= 0.5 * left_width.max(right_width) {
+    } else if left_width.min(right_width) >= 0.5 * left_width.max(right_width) && true_two_col {
         ColumnKind::Two
     } else {
         ColumnKind::Margin
@@ -75,6 +100,128 @@ pub fn columns_of(
         left_count,
         right_count: members.len() - left_count,
     }
+}
+
+/// Fallback two-column detection when a pull-quote or spanning heading crosses the gutter and hides it from
+/// full-page projection (`detect_columns`). Finds a middle gutter `split_x` where ≥75% of body lines sit cleanly
+/// on one side with balanced, y-overlapping prose columns.
+fn gutter_two_column(members: &[&Line]) -> Option<ColumnModel> {
+    if members.len() < 8 {
+        return None;
+    }
+    let x_min = members
+        .iter()
+        .map(|l| l.bbox[0])
+        .fold(f64::INFINITY, f64::min);
+    let x_max = members
+        .iter()
+        .map(|l| l.bbox[2])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let width = x_max - x_min;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+
+    let pct = |vals: &mut Vec<f64>, num: usize, den: usize| -> f64 {
+        vals.sort_by(f64::total_cmp);
+        let idx = ((vals.len() - 1) * num) / den;
+        vals[idx]
+    };
+
+    let mut best: Option<(usize, f64, f64)> = None; // (crossing, -gap, split_x)
+    for step in 0..=40 {
+        let cand_x = x_min + width * (0.30 + 0.40 * (step as f64 / 40.0));
+        let mut left: Vec<&&Line> = Vec::new();
+        let mut right: Vec<&&Line> = Vec::new();
+        for line in members {
+            if line.bbox[2] <= cand_x {
+                left.push(line);
+            } else if line.bbox[0] >= cand_x {
+                right.push(line);
+            }
+        }
+        if left.len() < 4 || right.len() < 4 {
+            continue;
+        }
+        let non_crossing = left.len() + right.len();
+        if (non_crossing as f64 / members.len() as f64) < 0.75 {
+            continue;
+        }
+        if left.iter().all(|l| bare_number(l)) || right.iter().all(|l| bare_number(l)) {
+            continue;
+        }
+        // Require vertical overlap so non-overlapping upper/lower blocks do not look side-by-side.
+        let left_y0 = left.iter().map(|l| l.bbox[1]).fold(f64::INFINITY, f64::min);
+        let left_y1 = left
+            .iter()
+            .map(|l| l.bbox[3])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let right_y0 = right
+            .iter()
+            .map(|l| l.bbox[1])
+            .fold(f64::INFINITY, f64::min);
+        let right_y1 = right
+            .iter()
+            .map(|l| l.bbox[3])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let overlap_y0 = left_y0.max(right_y0);
+        let overlap_y1 = left_y1.min(right_y1);
+        if overlap_y1 <= overlap_y0 {
+            continue;
+        }
+        let left_overlap = left
+            .iter()
+            .filter(|l| l.bbox[3] > overlap_y0 && l.bbox[1] < overlap_y1)
+            .count();
+        let right_overlap = right
+            .iter()
+            .filter(|l| l.bbox[3] > overlap_y0 && l.bbox[1] < overlap_y1)
+            .count();
+        if left_overlap < 3 || right_overlap < 3 {
+            continue;
+        }
+
+        let mut lx0: Vec<f64> = left.iter().map(|l| l.bbox[0]).collect();
+        let mut lx1: Vec<f64> = left.iter().map(|l| l.bbox[2]).collect();
+        let mut rx0: Vec<f64> = right.iter().map(|l| l.bbox[0]).collect();
+        let mut rx1: Vec<f64> = right.iter().map(|l| l.bbox[2]).collect();
+        let left_l = pct(&mut lx0, 1, 10);
+        let left_r = pct(&mut lx1, 9, 10);
+        let right_l = pct(&mut rx0, 1, 10);
+        let right_r = pct(&mut rx1, 9, 10);
+        let left_w = left_r - left_l;
+        let right_w = right_r - right_l;
+        let gap = right_l - left_r;
+        if gap < 6.0 || left_w <= 0.0 || right_w <= 0.0 {
+            continue;
+        }
+        if left_w.min(right_w) < 0.5 * left_w.max(right_w) {
+            continue;
+        }
+        let crossing = members.len() - non_crossing;
+        let split_x = (left_r + right_l) / 2.0;
+        let better = match best {
+            None => true,
+            Some((b_cross, b_neg_gap, _)) => {
+                crossing < b_cross || (crossing == b_cross && -gap < b_neg_gap)
+            }
+        };
+        if better {
+            best = Some((crossing, -gap, split_x));
+        }
+    }
+
+    let (_, _, split_x) = best?;
+    let left_count = members
+        .iter()
+        .filter(|line| line_center_x(line) < split_x)
+        .count();
+    Some(ColumnModel {
+        kind: ColumnKind::Two,
+        split_x,
+        left_count,
+        right_count: members.len() - left_count,
+    })
 }
 
 /// A number standing alone on its line ("24", "[24]"): a report's paragraph number when it stands in the margin.
@@ -282,8 +429,35 @@ pub fn note_column_model(
             && line.bbox[0] < model.split_x
             && line.bbox[2] > model.split_x
     };
-    if model.kind == ColumnKind::Two && members.iter().any(|&slot| crossing(&lines[slot])) {
-        model.kind = ColumnKind::Margin;
+    if model.kind == ColumnKind::Two {
+        let crossing_count = members.iter().filter(|&&slot| crossing(&lines[slot])).count();
+        let mut left_y0 = f64::INFINITY;
+        let mut left_y1 = f64::NEG_INFINITY;
+        let mut right_y0 = f64::INFINITY;
+        let mut right_y1 = f64::NEG_INFINITY;
+        let (mut left_n, mut right_n) = (0usize, 0usize);
+        for &slot in members {
+            let l = &lines[slot];
+            if !has_valid_bbox(l) {
+                continue;
+            }
+            if l.bbox[2] <= model.split_x {
+                left_n += 1;
+                left_y0 = left_y0.min(l.bbox[1]);
+                left_y1 = left_y1.max(l.bbox[3]);
+            } else if l.bbox[0] >= model.split_x - 2.0 {
+                right_n += 1;
+                right_y0 = right_y0.min(l.bbox[1]);
+                right_y1 = right_y1.max(l.bbox[3]);
+            }
+        }
+        let edge_ok = left_n >= 2
+            && right_n >= 2
+            && right_n * 5 >= members.len()
+            && left_y1.min(right_y1) > left_y0.max(right_y0);
+        if crossing_count > 2 || crossing_count * 5 > members.len() || !edge_ok {
+            model.kind = ColumnKind::Single;
+        }
     }
     model
 }

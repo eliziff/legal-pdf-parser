@@ -2930,13 +2930,17 @@ fn extract_text_from_operand_impl(
                                         return (!text.is_empty()).then(|| text.clone());
                                     }
                                 }
-                                if s == (b as char).to_string() {
-                                    // A CMap that maps a code to itself says
-                                    // nothing a Differences ligature name at
-                                    // that code does not say better.
-                                    if let Some(text) =
-                                        encoding_map.and_then(|map| map.sequences.get(&b))
+                                if let Some(text) =
+                                    encoding_map.and_then(|map| map.sequences.get(&b))
+                                {
+                                    if s == (b as char).to_string()
+                                        || (text.chars().count() >= 2
+                                            && s.chars().count() == 1
+                                            && text.starts_with(s.as_str()))
                                     {
+                                        // A CMap that maps a code to itself or truncates a
+                                        // /Differences ligature name (e.g. f_f_i -> "f", T_h -> "T")
+                                        // should yield the full ligature sequence.
                                         return Some(text.clone());
                                     }
                                 }

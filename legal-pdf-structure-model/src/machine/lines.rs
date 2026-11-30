@@ -98,6 +98,14 @@ pub const LINE_FEATURES: &[&str] = &[
     "wrap_)",
     "wrap_.",
     "wrap_",
+    "rule_above",
+    "rule_below",
+    "rule_left",
+    "rule_right",
+    "in_rect",
+    "rect_grid_density",
+    "xy_rank",
+    "xy_jump",
 ];
 
 /// The lexicon's word bits (`WORD_*`) and the look's (`LOOK_*`) follow the named features.
