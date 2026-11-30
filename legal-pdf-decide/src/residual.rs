@@ -323,6 +323,8 @@ pub fn weigh(
                 )
                 && fences.at(at).quotation == 0
                 && (1..=160).contains(&text.chars().count())
+                && text.chars().any(char::is_alphanumeric)
+                && !crate::pdf_rules::headings::rules::bare_number(text)
                 && !text.starts_with(char::is_lowercase)
                 && !text.contains("___")
                 && fences.continues[at].is_none()

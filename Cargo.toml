@@ -24,19 +24,20 @@ pdf-inspector = { path = "vendor/pdf-inspector", default-features = false }
 
 [features]
 default = []
+fs-cache = ["legal-pdf-core/fs-cache", "legal-pdf-structure/fs-cache"]
 pdf-lite = ["dep:legal-pdf-pages", "dep:legal-pdf-core", "dep:legal-pdf-extraction-processor", "dep:legal-pdf-structure", "dep:legal-pdf-support", "dep:serde", "dep:serde_json", "dep:sha2"]
 pdf = ["pdf-lite", "legal-structure/default"]
 ocr = ["pdf", "dep:legal-pdf-ocr"]
 indra = ["ocr"]
 fast-allocator = ["dep:mimalloc"]
-ppdoc = ["pdf", "legal-pdf-support/ppdoc"]
 # DOC, the structure stage's tier 1: pure-Rust heads over tier 0's reading.
 doc = ["pdf", "legal-pdf-structure/encoder"]
-full = ["indra", "ppdoc", "doc"]
+slanet = ["pdf", "legal-pdf-structure/slanet"]
+full = ["fs-cache", "indra", "doc", "slanet"]
 # TypeScript declarations of the types the engine hands JavaScript (the engine's export-types), never a runtime build.
 binding-types = ["legal-pdf-core?/binding-types", "legal-pdf-support?/binding-types", "legal-pdf-extraction-processor?/binding-types", "legal-pdf-pages?/binding-types"]
 # The command-line tools, which run this checkout's structure engine.
-cli = ["pdf", "dep:legal-citations-data", "dep:legal-citations"]
+cli = ["pdf", "fs-cache", "dep:legal-citations-data", "dep:legal-citations"]
 
 [lib]
 name = "legalpdf"

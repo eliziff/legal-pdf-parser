@@ -24,7 +24,8 @@ pub fn free_referenced_note_cells(fences: &mut Fences, pages: &[Page],
             .map(Slot)
             .filter_map(|slot| {
                 let line = slots.line(pages, slot);
-                if line.bbox[1] < page.height * 0.48
+                if (line.bbox[1] < page.height * 0.48
+                    && !(page_slot <= 2 && label_prefix(&line.text).is_some_and(|p| p.label.chars().all(is_note_symbol))))
                     || !evidence.label[slot.index()].is_some_and(|label| label.suppress == 0)
                 {
                     return None;
@@ -144,7 +145,9 @@ pub fn clear_false_bands(fences: &mut Fences, pages: &[Page], slots: &Slots, evi
         let opens_on_label = band
             .iter()
             .copied()
-            .filter(|slot| worded(slot))
+            .filter(|&slot| {
+                worded(&slot) || evidence.label[slot].is_some_and(|label| label.suppress == 0)
+            })
             .min_by(|&a, &b| top(a).total_cmp(&top(b)))
             .is_some_and(|first| {
                 evidence.label[first].is_some_and(|label| label.suppress == 0)

@@ -312,6 +312,40 @@ impl OcrProvider {
     pub fn new(options: &OcrOptions) -> Result<Self> {
         Self::from_prepared(options, Self::prepare(options)?)
     }
+    /// Computes the OCR cache identity from options and asset digests without loading ONNX Runtime or GPU sessions.
+    pub fn cache_identity(options: &OcrOptions) -> Result<String> {
+        if let Some(expected) = &options.expected_identity {
+            return Ok(expected.clone());
+        }
+        validate_options(options)?;
+        let root = required_path(&options.model_pack, "LEGALPDF_INDRA_MODEL_PACK", "Indra model pack")?;
+        let runtime = canonical_file(
+            &required_path(&options.runtime, "LEGALPDF_ONNXRUNTIME", "ONNX Runtime library")?,
+            "ONNX Runtime library",
+        )?;
+        let manifest_sha = provider_asset_sha256(&root.join("manifest.json"))?;
+        let runtime_sha = provider_asset_sha256(&runtime)?;
+        let orientation_sha = options
+            .orientation
+            .as_deref()
+            .map(provider_asset_sha256)
+            .transpose()?
+            .unwrap_or_default();
+        let backend = options.backend.map_or("auto", OrtBackend::name);
+        let device = options.device.as_deref().unwrap_or("");
+        Ok(format!(
+            "indra-opt-v1:backend={backend}:device={device}:manifest={manifest_sha}:runtime={runtime_sha}:orientation={orientation_sha}:tier={}:dpi={}:batch={}:bucket={}:workers={}:threads={}:layout-workers={}:cpu-arena={}:sep={}",
+            options.tier.name(),
+            options.dpi,
+            options.batch_size,
+            options.width_bucket,
+            options.workers,
+            options.threads,
+            options.layout_workers,
+            options.cpu_arena,
+            options.detect_separator,
+        ))
+    }
     pub fn prepare(options: &OcrOptions) -> Result<PreparedOcrProvider> {
         validate_options(options)?;
         let root = required_path(&options.model_pack, "LEGALPDF_INDRA_MODEL_PACK", "Indra model pack")?;

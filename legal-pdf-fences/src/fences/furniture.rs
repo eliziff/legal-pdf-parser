@@ -80,7 +80,18 @@ pub fn read_page_numbers(fences: &mut Fences, pages: &[Page],
         let band = legal_pdf_pages::EDGE_BAND * page.height;
         let alone = |at: &usize| {
             let line = &page.lines[*at];
-            line.text.trim().chars().count() <= 12
+            let lh = (line.bbox[3] - line.bbox[1]).max(1.0);
+            let same_row_alpha = page.lines.iter().enumerate().any(|(oi, other)| {
+                if oi == *at {
+                    return false;
+                }
+                let oh = (other.bbox[3] - other.bbox[1]).max(1.0);
+                let v_overlap = other.bbox[3].min(line.bbox[3]) - other.bbox[1].max(line.bbox[1]);
+                v_overlap >= 0.4 * lh.min(oh)
+                    && other.text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+            });
+            !same_row_alpha
+                && line.text.trim().chars().count() <= 12
                 && (line.bbox[3] < band || line.bbox[1] > page.height - band)
         };
         if let Some(at) = second

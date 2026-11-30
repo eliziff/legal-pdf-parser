@@ -4,8 +4,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::indra_native::madd_wasm;
 use crate::indra_native::{
-    linear_packed, parse_onnx_model, OnnxTensor, PackedLinear, HARD_SWISH_SIXTH,
+    linear_packed, parse_onnx_model, write_f32s, write_u32, BinReader, OnnxTensor, PackedLinear, HARD_SWISH_SIXTH,
 };
 
 /// Reusable per-worker scratch buffers so per-page detection allocates zero heap memory after warmup.
@@ -54,6 +56,27 @@ impl DwWeights {
             kernel,
         })
     }
+
+    fn write_bin(&self, out: &mut Vec<u8>) {
+        write_u32(out, self.channels as u32);
+        write_u32(out, self.kernel as u32);
+        write_f32s(out, &self.w_t);
+        write_f32s(out, &self.b);
+    }
+
+    fn read_bin(r: &mut BinReader<'_>) -> Result<Self, String> {
+        let channels = r.read_u32()? as usize;
+        let kernel = r.read_u32()? as usize;
+        let kk = kernel.checked_mul(kernel).and_then(|v| v.checked_mul(channels)).ok_or_else(|| "DwWeights dimensions overflow".to_owned())?;
+        let w_t = r.read_f32_vec(kk)?;
+        let b = r.read_f32_vec(channels)?;
+        Ok(Self {
+            w_t,
+            b,
+            channels,
+            kernel,
+        })
+    }
 }
 
 struct DetResBlock {
@@ -94,6 +117,113 @@ impl DetectorNative {
         let bytes = std::fs::read(path)
             .map_err(|err| format!("failed to read detector ONNX model {}: {err}", path.display()))?;
         Self::from_onnx_bytes(&bytes)
+    }
+
+    /// Load from either pre-packed `INDET1` binary weights or a raw Indra detector ONNX protobuf.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.starts_with(b"INDET1\0\0") {
+            Self::from_packed_bytes(bytes)
+        } else {
+            Self::from_onnx_bytes(bytes)
+        }
+    }
+
+    /// Serialize pre-packed detector weights for fast worker initialization.
+    pub fn to_packed_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"INDET1\0\0");
+        write_u32(&mut out, self.stem_channels as u32);
+        write_f32s(&mut out, &self.stem_w_t);
+        write_f32s(&mut out, &self.stem_b);
+        for stage in &self.stages {
+            stage.down_dw.write_bin(&mut out);
+            stage.down_pw.write_bin(&mut out);
+            write_u32(&mut out, stage.out_channels as u32);
+            write_u32(&mut out, stage.blocks.len() as u32);
+            for block in &stage.blocks {
+                block.expand.write_bin(&mut out);
+                block.dw.write_bin(&mut out);
+                block.project.write_bin(&mut out);
+                write_u32(&mut out, block.expand_channels as u32);
+            }
+        }
+        for lat in &self.lat {
+            lat.write_bin(&mut out);
+        }
+        write_u32(&mut out, self.fpn_channels as u32);
+        self.smooth.write_bin(&mut out);
+        self.stem_lat.write_bin(&mut out);
+        write_u32(&mut out, self.stem_lat_channels as u32);
+        self.head0.write_bin(&mut out);
+        self.head1.write_bin(&mut out);
+        self.head2.write_bin(&mut out);
+        write_f32s(&mut out, &[self.softplus_scale]);
+        out
+    }
+
+    /// Deserialize pre-packed `INDET1` detector weights without protobuf parsing.
+    pub fn from_packed_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = BinReader::new(bytes);
+        r.expect_magic(b"INDET1\0\0")?;
+        let stem_channels = r.read_u32()? as usize;
+        let stem_w_t = r.read_f32_vec(stem_channels.checked_mul(9).ok_or_else(|| "stem overflow".to_owned())?)?;
+        let stem_b = r.read_f32_vec(stem_channels)?;
+        let mut stages_vec = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let down_dw = DwWeights::read_bin(&mut r)?;
+            let down_pw = PackedLinear::read_bin(&mut r)?;
+            let out_channels = r.read_u32()? as usize;
+            let n_blocks = r.read_u32()? as usize;
+            let mut blocks = Vec::with_capacity(n_blocks);
+            for _ in 0..n_blocks {
+                let expand = PackedLinear::read_bin(&mut r)?;
+                let dw = DwWeights::read_bin(&mut r)?;
+                let project = PackedLinear::read_bin(&mut r)?;
+                let expand_channels = r.read_u32()? as usize;
+                blocks.push(DetResBlock {
+                    expand,
+                    dw,
+                    project,
+                    expand_channels,
+                });
+            }
+            stages_vec.push(DetStage {
+                down_dw,
+                down_pw,
+                out_channels,
+                blocks,
+            });
+        }
+        let stages: [DetStage; 4] = stages_vec.try_into().map_err(|_| "expected 4 detector stages".to_owned())?;
+        let lat: [PackedLinear; 4] = [
+            PackedLinear::read_bin(&mut r)?,
+            PackedLinear::read_bin(&mut r)?,
+            PackedLinear::read_bin(&mut r)?,
+            PackedLinear::read_bin(&mut r)?,
+        ];
+        let fpn_channels = r.read_u32()? as usize;
+        let smooth = DwWeights::read_bin(&mut r)?;
+        let stem_lat = PackedLinear::read_bin(&mut r)?;
+        let stem_lat_channels = r.read_u32()? as usize;
+        let head0 = PackedLinear::read_bin(&mut r)?;
+        let head1 = DwWeights::read_bin(&mut r)?;
+        let head2 = PackedLinear::read_bin(&mut r)?;
+        let softplus_scale = r.read_f32()?;
+        Ok(Self {
+            stem_w_t,
+            stem_b,
+            stem_channels,
+            stages,
+            lat,
+            fpn_channels,
+            smooth,
+            stem_lat,
+            stem_lat_channels,
+            head0,
+            head1,
+            head2,
+            softplus_scale,
+        })
     }
 
     /// Parse weights and graph order directly from an Indra detector ONNX protobuf byte slice.
@@ -717,7 +847,7 @@ fn stem_conv3x3_s2_hardswish_wasm(
                             }
                             let xv = f32x4_splat(*src_p.add(iy as usize * in_w + ix as usize));
                             let wv = v128_load(w_p.add((ky as usize * 3 + kx as usize) * channels + c) as *const v128);
-                            acc = f32x4_add(acc, f32x4_mul(xv, wv));
+                            acc = madd_wasm(xv, wv, acc);
                         }
                     }
                     let gate = f32x4_pmin(f32x4_pmax(f32x4_add(acc, three), zero), six);
@@ -922,7 +1052,7 @@ fn dw_wasm<const K: usize, const STRIDE: usize>(
                             for kx in 0..K {
                                 let sv = v128_load(row_p.add(kx * channels) as *const v128);
                                 let wv = v128_load(w_p.add((ky * K + kx) * channels + ch) as *const v128);
-                                acc = f32x4_add(acc, f32x4_mul(sv, wv));
+                                acc = madd_wasm(sv, wv, acc);
                             }
                         }
                         let gate = f32x4_pmin(f32x4_pmax(f32x4_add(acc, three), zero), six);
@@ -949,7 +1079,7 @@ fn dw_wasm<const K: usize, const STRIDE: usize>(
                                 }
                                 let sv = v128_load(s_p.add((iy as usize * in_w + ix as usize) * channels + ch) as *const v128);
                                 let wv = v128_load(w_p.add((ky * K + kx) * channels + ch) as *const v128);
-                                acc = f32x4_add(acc, f32x4_mul(sv, wv));
+                                acc = madd_wasm(sv, wv, acc);
                             }
                         }
                         let gate = f32x4_pmin(f32x4_pmax(f32x4_add(acc, three), zero), six);
@@ -1088,12 +1218,28 @@ pub mod wasm_abi {
         }
         // SAFETY: caller provides `len` readable bytes allocated in Wasm linear memory.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        match DetectorNative::from_onnx_bytes(bytes) {
+        match DetectorNative::from_bytes(bytes) {
             Ok(model) => Box::into_raw(Box::new(WasmDetector {
                 model,
                 scratch: DetectorScratch::default(),
             })) as usize,
             Err(_) => 0,
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn detector_pack(ptr: *const u8, len: usize, out_len: *mut usize) -> *mut u8 {
+        if ptr.is_null() || len == 0 || out_len.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: caller provides `len` readable bytes and a writable `out_len` slot in linear memory.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        match DetectorNative::from_bytes(bytes) {
+            Ok(model) => {
+                let packed = model.to_packed_bytes();
+                unsafe { crate::indra_native::wasm_abi::pack_into_wasm(&packed, out_len) }
+            }
+            Err(_) => std::ptr::null_mut(),
         }
     }
 

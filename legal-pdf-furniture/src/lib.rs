@@ -707,9 +707,13 @@ fn extend_stacked_band(
             .copied()
             .filter(|&index| {
                 let (line, size) = (&page.lines[index], page.lines[index].size);
+                let lt = line.text.trim();
+                let prose_or_fn_cue = lt.chars().next().is_some_and(|c| c.is_lowercase() || matches!(c, '*' | '\u{2217}' | '\u{2020}' | '\u{2021}'))
+                    || lt.ends_with('-');
                 !is_anchor(found[index])
                     && found[index].is_none()
                     && !line_label(index)
+                    && !prose_or_fn_cue
                     && size > 0.0
                     && size < body_size * 0.90
                     && members.iter().any(|&anchor_index| {

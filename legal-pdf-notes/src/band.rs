@@ -800,9 +800,19 @@ fn labels(
             let value = prefix.label.parse::<u32>().ok();
             let counts_on =
                 separator.is_none() && small && value == Some(next_label) && referenced();
+            let sym_near_endnotes = prefix.label.chars().all(is_note_symbol)
+                && (*place > 0
+                    && matches!(
+                        sheet.line(*place - 1).text.trim().to_ascii_lowercase().as_str(),
+                        "endnotes" | "notes"
+                    )
+                    || candidates.iter().any(|(cp, pfx, _)| {
+                        *cp > *place && *cp <= *place + 6 && pfx.label.trim() == "1"
+                    }));
             let note = endnote_page
                 || in_margin
                 || counts_on
+                || sym_near_endnotes
                 || (lower
                     && (separator.is_some_and(|cut| line.bbox[1] >= cut - reading.tolerance)
                         || (facts.columns.kind == ColumnKind::Two && *typographic)

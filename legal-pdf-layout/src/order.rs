@@ -37,11 +37,16 @@ pub fn column_geometry_order(
         (Vec::with_capacity(sorted.len()), Vec::new(), Vec::new());
     for slot in sorted {
         let line = &lines[slot];
-        if !has_valid_bbox(line) || line_width(line) / page_width > 0.55 {
+        let crosses_split = model.kind == ColumnKind::Two
+            && line.bbox[0] < model.split_x
+            && line.bbox[2] > model.split_x;
+        if !has_valid_bbox(line) || line_width(line) / page_width > 0.55 || crosses_split {
             ordered.append(&mut left);
             ordered.append(&mut right);
             ordered.push(slot);
-        } else if line_center_x(line) < model.split_x {
+        } else if line.bbox[2] <= model.split_x
+            || (line.bbox[0] < model.split_x && line_center_x(line) < model.split_x)
+        {
             left.push(slot);
         } else {
             right.push(slot);
@@ -155,7 +160,8 @@ pub fn arbitrate_body_order(
         // nothing; the challenger reading the columns one after the other stands.
         let rows = source_run <= 2
             && source_switches >= minimum_switches
-            && challenger_switches * 4 <= source_switches;
+            && challenger_switches * 4 <= source_switches
+            && broken(challenger_hyphens) <= broken(source_hyphens);
         if rows
             || source_switches >= minimum_switches
                 && source_run <= 6
@@ -220,7 +226,7 @@ pub fn repair_drop_caps(lines: &[Line], members: &mut Vec<usize>) {
                 let candidate = &lines[candidate];
                 other != index
                     && candidate.size <= body_size * 1.4
-                    && candidate.bbox[0] >= line.bbox[2] - body_size
+                    && candidate.bbox[0] >= line.bbox[0]
                     && candidate.bbox[0] - line.bbox[2] <= body_size * 3.0
                     && candidate.bbox[1] < line.bbox[3]
                     && candidate.bbox[3] > line.bbox[1]
@@ -271,7 +277,47 @@ pub fn page_order(
         }
         .push(slot);
     }
-    repair_drop_caps(lines, &mut body);
+    let body_sz = median(
+        body.iter()
+            .map(|&slot| lines[slot].size)
+            .filter(|size| (4.0..=24.0).contains(size))
+            .collect(),
+    );
+    if body_sz > 0.0 {
+        let is_drop_cap_slot = |&slot: &usize| -> bool {
+            let line = &lines[slot];
+            let text = line.text.trim();
+            text.chars().count() == 1
+                && text.chars().all(char::is_alphabetic)
+                && line.size >= body_sz * 1.8
+                && body.iter().any(|&b_slot| {
+                    let b_line = &lines[b_slot];
+                    b_line.size <= body_sz * 1.4
+                        && b_line.bbox[0] >= line.bbox[0]
+                        && b_line.bbox[0] - line.bbox[2] <= body_sz * 3.0
+                        && b_line.bbox[1] < line.bbox[3]
+                        && b_line.bbox[3] > line.bbox[1]
+                })
+        };
+        let mut rescued = Vec::new();
+        note.retain(|slot| {
+            if is_drop_cap_slot(slot) {
+                rescued.push(*slot);
+                false
+            } else {
+                true
+            }
+        });
+        footer.retain(|slot| {
+            if is_drop_cap_slot(slot) {
+                rescued.push(*slot);
+                false
+            } else {
+                true
+            }
+        });
+        body.extend(rescued);
+    }
     let contents =
         table_page && contents && !has_table_caption(body.iter().map(|&slot| &lines[slot]));
     let uncertain = if contents && y_regressions(lines, &body) > 0 {
@@ -292,6 +338,7 @@ pub fn page_order(
         body.extend(lane);
         uncertain
     };
+    repair_drop_caps(lines, &mut body);
     let diagnostics = uncertain
         .then(|| Diagnostic::new("COLUMN_ORDER_UNCERTAIN", Some(page.index)))
         .into_iter()

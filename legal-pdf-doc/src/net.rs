@@ -26,7 +26,31 @@ pub struct Meta {
     pub normalize: bool,
     pub vocab_size: usize,
     pub unknown: usize,
+    #[serde(default)]
+    pub tok_seq_dim: usize,
+    #[serde(default)]
+    pub page_layers: usize,
+    #[serde(default)]
+    pub order_doc_ctx: bool,
+    #[serde(default)]
+    pub order_global_layers: usize,
+    #[serde(default)]
+    pub order_geom: bool,
+    #[serde(default)]
+    pub order_d: usize,
+    #[serde(default)]
+    pub has_role_crf: bool,
     pub trees: HashMap<String, super::trees::Tables>,
+}
+
+impl Meta {
+    pub fn order_d(&self) -> usize {
+        if self.order_d > 0 {
+            self.order_d
+        } else {
+            self.d
+        }
+    }
 }
 
 /// Outputs of Detect + Templates + spatial line-pair scoring for one document.
@@ -68,12 +92,24 @@ pub struct ConstructOut {
     pub gap: Vec<f32>,
 }
 
+enum LinearWeights {
+    /// Weights packed as `[out_pad / 16, inp, 16]` with zero padding in `out..out_pad`.
+    F32(Vec<f32>),
+    /// INT8 weights packed as `[out_pad / 16, inp_pad4 / 4, 16, 4]` for VEX AVX-VNNI `_mm256_dpbusd_avx_epi32`.
+    #[cfg(target_arch = "x86_64")]
+    Vnni {
+        inp_pad4: usize,
+        w_q: Vec<i8>,
+        w_s: Vec<f32>,
+        w_zp: Vec<i32>,
+    },
+}
+
 struct Linear {
     out: usize,
     out_pad: usize,
     inp: usize,
-    /// Weights packed as `[out_pad / 16, inp, 16]` with zero padding in `out..out_pad`.
-    w: Vec<f32>,
+    weights: LinearWeights,
     /// Bias padded to `out_pad` (zeros when absent).
     b: Vec<f32>,
 }
@@ -103,9 +139,24 @@ struct TransformerLayer {
     spatial_bias: Option<Linear>,
 }
 
+struct TokenSeqNet {
+    hidden: usize,
+    heads: usize,
+    proj: Linear,
+    conv3_w: Vec<f32>,
+    conv3_b: Vec<f32>,
+    conv5_w: Vec<f32>,
+    conv5_b: Vec<f32>,
+    pw: Linear,
+    attn: Linear,
+    out_ln: LayerNorm,
+    out_lin: Linear,
+}
+
 struct DetectNet {
     text0: Linear,
     text2: LayerNorm,
+    tok_seq: Option<TokenSeqNet>,
     pos0: Linear,
     pos2: Linear,
     pos4: LayerNorm,
@@ -115,8 +166,8 @@ struct DetectNet {
     decided0: Linear,
     decided2: LayerNorm,
     fuse: Linear,
-    pre: TransformerLayer,
-    post: TransformerLayer,
+    pre: Vec<TransformerLayer>,
+    post: Vec<TransformerLayer>,
     trans_geom0: Linear,
     trans_geom2: Linear,
     trans_fuse0: LayerNorm,
@@ -131,6 +182,8 @@ struct DetectNet {
     pred_r0: Linear,
     pred_r2: Linear,
     role: Linear,
+    role_crf: Option<Vec<f32>>,
+    role_crf_start: Option<Vec<f32>>,
     flags: Linear,
     table_col: Linear,
     speaker: Linear,
@@ -143,6 +196,29 @@ struct TemplatesNet {
     encoder: Vec<TransformerLayer>,
     back0: Linear,
     back1: LayerNorm,
+}
+
+struct PagesNet {
+    in_proj0: Linear,
+    in_proj2: LayerNorm,
+    encoder: Vec<TransformerLayer>,
+    back0: LayerNorm,
+    back1: Linear,
+}
+
+struct DocCtxNet {
+    ln0: LayerNorm,
+    lin1: Linear,
+    lin3: Linear,
+}
+
+struct GlobalBlocksNet {
+    in_ln0: LayerNorm,
+    in_lin1: Linear,
+    in_lin3: Linear,
+    encoder: Vec<TransformerLayer>,
+    back_ln0: LayerNorm,
+    back_lin1: Linear,
 }
 
 struct PairHeadNet {
@@ -160,7 +236,10 @@ struct OrderNet {
     role0: Embedding,
     role2: LayerNorm,
     fuse: Linear,
+    geom: Option<Linear>,
     encoder: Vec<TransformerLayer>,
+    doc_ctx: Option<DocCtxNet>,
+    global_blocks: Option<GlobalBlocksNet>,
     goes_on: PairHeadNet,
     note_of: PairHeadNet,
     successor: PairHeadNet,
@@ -177,6 +256,7 @@ pub struct ConstructNet {
     enclosing: Linear,
     opener_proj: Linear,
     layers: Vec<TransformerLayer>,
+    attn_bias: Option<Embedding>,
     parent_q: Linear,
     parent_k: Linear,
     sibling_q: Linear,
@@ -188,6 +268,7 @@ pub struct ConstructNet {
 pub struct Net {
     detect: DetectNet,
     templates: TemplatesNet,
+    pages: Option<PagesNet>,
     order: OrderNet,
     pub headings: ConstructNet,
     pub bodies: ConstructNet,
@@ -213,14 +294,49 @@ impl Linear {
         }
         let tiles = out.div_ceil(16);
         let out_pad = tiles * 16;
-        let mut w = vec![0f32; out_pad * inp];
-        for (r, &scale) in scales.iter().enumerate() {
-            let row = &wq.bytes[r * inp..(r + 1) * inp];
-            let tile_base = (r >> 4) * inp * 16 + (r & 15);
-            for (k, &q) in row.iter().enumerate() {
-                w[tile_base + k * 16] = f32::from(q as i8) * scale;
+        #[cfg(target_arch = "x86_64")]
+        let use_vnni = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avxvnni");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_vnni = false;
+
+        let weights = if use_vnni {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let inp_pad4 = inp.div_ceil(4) * 4;
+                let k_blocks = inp_pad4 / 4;
+                let mut w_q = vec![0i8; out_pad * inp_pad4];
+                let mut w_s = vec![0f32; out_pad];
+                let mut w_zp = vec![0i32; out_pad];
+                for (r, &scale) in scales.iter().enumerate() {
+                    let row = &wq.bytes[r * inp..(r + 1) * inp];
+                    let (tile, lane) = (r >> 4, r & 15);
+                    let mut sum_q = 0i32;
+                    for (k, &q) in row.iter().enumerate() {
+                        let qi = q as i8;
+                        let (kb, kl) = (k >> 2, k & 3);
+                        w_q[(tile * k_blocks + kb) * 64 + lane * 4 + kl] = qi;
+                        sum_q += i32::from(qi);
+                    }
+                    w_s[r] = scale;
+                    w_zp[r] = 128 * sum_q;
+                }
+                LinearWeights::Vnni { inp_pad4, w_q, w_s, w_zp }
             }
-        }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!()
+        } else {
+            let mut w = vec![0f32; out_pad * inp];
+            for (r, &scale) in scales.iter().enumerate() {
+                let row = &wq.bytes[r * inp..(r + 1) * inp];
+                let tile_base = (r >> 4) * inp * 16 + (r & 15);
+                for (k, &q) in row.iter().enumerate() {
+                    w[tile_base + k * 16] = f32::from(q as i8) * scale;
+                }
+            }
+            LinearWeights::F32(w)
+        };
         let mut b = vec![0f32; out_pad];
         if let Some(bias) = tensors.get(&format!("{prefix}.b")) {
             let vals = bias.f32s();
@@ -233,18 +349,22 @@ impl Linear {
             out,
             out_pad,
             inp,
-            w,
+            weights,
             b,
         })
     }
 
     fn forward(&self, x: &[f32], n: usize, threads: usize) -> Vec<f32> {
         let mut out = vec![0f32; n * self.out];
-        if n == 0 || self.out == 0 {
-            return out;
-        }
-        linear_into(x, n, self, &mut out, threads);
+        self.forward_into(x, n, &mut out, threads);
         out
+    }
+
+    fn forward_into(&self, x: &[f32], n: usize, dst: &mut [f32], threads: usize) {
+        if n == 0 || self.out == 0 {
+            return;
+        }
+        linear_into(x, n, self, dst, threads);
     }
 }
 
@@ -276,12 +396,6 @@ impl LayerNorm {
                 dst[j] = (src[j] - mean) * inv_std * self.w[j] + self.b[j];
             }
         }
-    }
-
-    fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let mut out = vec![0f32; x.len()];
-        self.forward_into(x, &mut out);
-        out
     }
 
     fn forward_inplace(&self, x: &mut [f32]) {
@@ -385,6 +499,10 @@ impl ConstructNet {
         let layers = (0..tree_layers)
             .map(|i| TransformerLayer::load(tensors, &format!("{prefix}.layers.{i}"), false))
             .collect::<Result<Vec<_>, _>>()?;
+        let attn_bias = tensors
+            .contains_key(&format!("{prefix}.attn_bias.w"))
+            .then(|| Embedding::load(tensors, &format!("{prefix}.attn_bias")))
+            .transpose()?;
         Ok(Self {
             in_proj,
             node_role: Embedding::load(tensors, &format!("{prefix}.node_role"))?,
@@ -393,11 +511,207 @@ impl ConstructNet {
             enclosing: Linear::load(tensors, &format!("{prefix}.enclosing"))?,
             opener_proj: Linear::load(tensors, &format!("{prefix}.opener_proj"))?,
             layers,
+            attn_bias,
             parent_q: Linear::load(tensors, &format!("{prefix}.parent.q"))?,
             parent_k: Linear::load(tensors, &format!("{prefix}.parent.k"))?,
             sibling_q: Linear::load(tensors, &format!("{prefix}.sibling.q"))?,
             sibling_k: Linear::load(tensors, &format!("{prefix}.sibling.k"))?,
             gap: Linear::load(tensors, &format!("{prefix}.gap"))?,
+        })
+    }
+}
+
+impl TokenSeqNet {
+    fn load(tensors: &HashMap<String, Tensor>, prefix: &str) -> Result<Self, String> {
+        let proj = Linear::load(tensors, &format!("{prefix}.proj"))?;
+        let hidden = proj.out;
+        let conv3_w = req(tensors, &format!("{prefix}.conv3_w"))?.f32s();
+        let conv3_b = req(tensors, &format!("{prefix}.conv3_b"))?.f32s();
+        let conv5_w = req(tensors, &format!("{prefix}.conv5_w"))?.f32s();
+        let conv5_b = req(tensors, &format!("{prefix}.conv5_b"))?.f32s();
+        if conv3_w.len() != 3 * hidden
+            || conv3_b.len() != hidden
+            || conv5_w.len() != 5 * hidden
+            || conv5_b.len() != hidden
+        {
+            return Err(format!("{prefix}: mismatched conv weight shapes"));
+        }
+        Ok(Self {
+            hidden,
+            heads: 4,
+            proj,
+            conv3_w,
+            conv3_b,
+            conv5_w,
+            conv5_b,
+            pw: Linear::load(tensors, &format!("{prefix}.pw"))?,
+            attn: Linear::load(tensors, &format!("{prefix}.attn"))?,
+            out_ln: LayerNorm::load(tensors, &format!("{prefix}.out.0"))?,
+            out_lin: Linear::load(tensors, &format!("{prefix}.out.1"))?,
+        })
+    }
+
+    fn forward(
+        &self,
+        tok_vecs: &[f32],
+        tok_counts: &[usize],
+        n: usize,
+        d: usize,
+        threads: usize,
+    ) -> Vec<f32> {
+        let t_len: usize = tok_counts.iter().take(n).sum();
+        if t_len == 0 || n == 0 {
+            return vec![0.0f32; n * d];
+        }
+        let h = self.hidden;
+        let mut x0 = self.proj.forward(&tok_vecs[..t_len * self.proj.inp], t_len, threads);
+        silu(&mut x0);
+
+        let mut pw_in = vec![0.0f32; t_len * 2 * h];
+        let mut at = 0usize;
+        for &c in tok_counts.iter().take(n) {
+            for p in 0..c {
+                let row_base = (at + p) * 2 * h;
+                pw_in[row_base..row_base + h].copy_from_slice(&self.conv3_b);
+                for k_idx in 0..3 {
+                    let q = p as isize + (k_idx as isize - 1);
+                    if q >= 0 && (q as usize) < c {
+                        let src = &x0[(at + q as usize) * h..(at + q as usize + 1) * h];
+                        let w = &self.conv3_w[k_idx * h..(k_idx + 1) * h];
+                        let dst = &mut pw_in[row_base..row_base + h];
+                        for j in 0..h {
+                            dst[j] += src[j] * w[j];
+                        }
+                    }
+                }
+                pw_in[row_base + h..row_base + 2 * h].copy_from_slice(&self.conv5_b);
+                for k_idx in 0..5 {
+                    let q = p as isize + (k_idx as isize - 2);
+                    if q >= 0 && (q as usize) < c {
+                        let src = &x0[(at + q as usize) * h..(at + q as usize + 1) * h];
+                        let w = &self.conv5_w[k_idx * h..(k_idx + 1) * h];
+                        let dst = &mut pw_in[row_base + h..row_base + 2 * h];
+                        for j in 0..h {
+                            dst[j] += src[j] * w[j];
+                        }
+                    }
+                }
+            }
+            at += c;
+        }
+
+        let mut pw_out = self.pw.forward(&pw_in, t_len, threads);
+        silu(&mut pw_out);
+        for (dst, &src) in x0.iter_mut().zip(&pw_out) {
+            *dst += src;
+        }
+        drop(pw_in);
+        drop(pw_out);
+
+        let logits = self.attn.forward(&x0, t_len, threads);
+        let heads = self.heads;
+        let head_dim = h / heads;
+        let mut feat = vec![0.0f32; n * 3 * h];
+        let mut at = 0usize;
+        for (i, &c) in tok_counts.iter().take(n).enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let row = &mut feat[i * 3 * h..(i + 1) * 3 * h];
+            for head in 0..heads {
+                let mut top = f32::NEG_INFINITY;
+                for p in 0..c {
+                    let l = logits[(at + p) * heads + head];
+                    if l > top {
+                        top = l;
+                    }
+                }
+                let mut sum_w = 0.0f32;
+                for p in 0..c {
+                    sum_w += (logits[(at + p) * heads + head] - top).exp();
+                }
+                let inv = sum_w.max(1e-9).recip();
+                let dst = &mut row[head * head_dim..(head + 1) * head_dim];
+                for p in 0..c {
+                    let w = (logits[(at + p) * heads + head] - top).exp() * inv;
+                    let src = &x0[(at + p) * h + head * head_dim..(at + p) * h + (head + 1) * head_dim];
+                    for j in 0..head_dim {
+                        dst[j] += w * src[j];
+                    }
+                }
+            }
+            let p_end = c.min(3);
+            let p_inv = (p_end as f32).recip();
+            for p in 0..p_end {
+                let src = &x0[(at + p) * h..(at + p + 1) * h];
+                let dst = &mut row[h..2 * h];
+                for j in 0..h {
+                    dst[j] += src[j] * p_inv;
+                }
+            }
+            let s_start = c.saturating_sub(2);
+            let s_inv = ((c - s_start) as f32).recip();
+            for p in s_start..c {
+                let src = &x0[(at + p) * h..(at + p + 1) * h];
+                let dst = &mut row[2 * h..3 * h];
+                for j in 0..h {
+                    dst[j] += src[j] * s_inv;
+                }
+            }
+            at += c;
+        }
+        self.out_ln.forward_inplace(&mut feat);
+        let mut res = self.out_lin.forward(&feat, n, threads);
+        for (i, &c) in tok_counts.iter().take(n).enumerate() {
+            if c == 0 {
+                res[i * d..(i + 1) * d].fill(0.0);
+            }
+        }
+        res
+    }
+}
+
+impl PagesNet {
+    fn load(tensors: &HashMap<String, Tensor>, layers: usize) -> Result<Self, String> {
+        Ok(Self {
+            in_proj0: Linear::load(tensors, "pages.in_proj.0")?,
+            in_proj2: LayerNorm::load(tensors, "pages.in_proj.2")?,
+            encoder: (0..layers)
+                .map(|i| TransformerLayer::load(tensors, &format!("pages.encoder.{i}"), false))
+                .collect::<Result<Vec<_>, _>>()?,
+            back0: LayerNorm::load(tensors, "pages.back.0")?,
+            back1: Linear::load(tensors, "pages.back.1")?,
+        })
+    }
+}
+
+impl DocCtxNet {
+    fn load(tensors: &HashMap<String, Tensor>) -> Result<Self, String> {
+        Ok(Self {
+            ln0: LayerNorm::load(tensors, "order.doc_ctx.0")?,
+            lin1: Linear::load(tensors, "order.doc_ctx.1")?,
+            lin3: Linear::load(tensors, "order.doc_ctx.3")?,
+        })
+    }
+}
+
+impl GlobalBlocksNet {
+    fn load(tensors: &HashMap<String, Tensor>, layers: usize) -> Result<Self, String> {
+        Ok(Self {
+            in_ln0: LayerNorm::load(tensors, "order.global_blocks.in_proj.0")?,
+            in_lin1: Linear::load(tensors, "order.global_blocks.in_proj.1")?,
+            in_lin3: Linear::load(tensors, "order.global_blocks.in_proj.3")?,
+            encoder: (0..layers)
+                .map(|i| {
+                    TransformerLayer::load(
+                        tensors,
+                        &format!("order.global_blocks.encoder.{i}"),
+                        false,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            back_ln0: LayerNorm::load(tensors, "order.global_blocks.back.0")?,
+            back_lin1: Linear::load(tensors, "order.global_blocks.back.1")?,
         })
     }
 }
@@ -486,7 +800,7 @@ unsafe fn fmadd_scaled_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn linear_chunk_avx2(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
+unsafe fn linear_chunk_avx2(x: &[f32], rows: usize, lin: &Linear, w: &[f32], dst: &mut [f32]) {
     use std::arch::x86_64::*;
     if rows == 0 || lin.out == 0 {
         return;
@@ -496,12 +810,12 @@ unsafe fn linear_chunk_avx2(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32
     let tiles = lin.out_pad / 16;
     assert!(
         x.len() >= rows * inp
-            && lin.w.len() >= lin.out_pad * inp
+            && w.len() >= lin.out_pad * inp
             && lin.b.len() >= lin.out_pad
             && dst.len() >= rows * out_dim
     );
     let x_base = x.as_ptr();
-    let w_base = lin.w.as_ptr();
+    let w_base = w.as_ptr();
     let b_base = lin.b.as_ptr();
     let dst_base = dst.as_mut_ptr();
     let tile_stride = inp * 16;
@@ -669,7 +983,7 @@ fn fmadd_scaled_wasm(dst: &mut [f32], src: &[f32], scale: f32) {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn linear_chunk_wasm(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
+fn linear_chunk_wasm(x: &[f32], rows: usize, lin: &Linear, w: &[f32], dst: &mut [f32]) {
     use core::arch::wasm32::*;
     if rows == 0 || lin.out == 0 {
         return;
@@ -679,12 +993,12 @@ fn linear_chunk_wasm(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
     let tiles = lin.out_pad / 16;
     assert!(
         x.len() >= rows * inp
-            && lin.w.len() >= lin.out_pad * inp
+            && w.len() >= lin.out_pad * inp
             && lin.b.len() >= lin.out_pad
             && dst.len() >= rows * out_dim
     );
     let x_base = x.as_ptr();
-    let w_base = lin.w.as_ptr();
+    let w_base = w.as_ptr();
     let b_base = lin.b.as_ptr();
     let dst_base = dst.as_mut_ptr();
     let tile_stride = inp * 16;
@@ -815,7 +1129,7 @@ fn fmadd_scaled_scalar(dst: &mut [f32], src: &[f32], scale: f32) {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn linear_chunk_scalar(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
+fn linear_chunk_scalar(x: &[f32], rows: usize, lin: &Linear, w: &[f32], dst: &mut [f32]) {
     if rows == 0 || lin.out == 0 {
         return;
     }
@@ -824,7 +1138,7 @@ fn linear_chunk_scalar(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
     let tiles = lin.out_pad / 16;
     assert!(
         x.len() >= rows * inp
-            && lin.w.len() >= lin.out_pad * inp
+            && w.len() >= lin.out_pad * inp
             && lin.b.len() >= lin.out_pad
             && dst.len() >= rows * out_dim
     );
@@ -837,7 +1151,7 @@ fn linear_chunk_scalar(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
             let rem = (out_dim - c).min(16);
             let mut b_init = [0.0f32; 16];
             b_init.copy_from_slice(&lin.b[c..c + 16]);
-            let w_tile = &lin.w[tile * tile_stride..(tile + 1) * tile_stride];
+            let w_tile = &w[tile * tile_stride..(tile + 1) * tile_stride];
             let mut r = r_block;
             while r + 4 <= r_end {
                 let x0 = &x[r * inp..(r + 1) * inp];
@@ -884,21 +1198,176 @@ fn linear_chunk_scalar(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
     }
 }
 
-#[inline(always)]
-fn linear_chunk(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2+FMA availability checked above; linear_chunk_avx2 asserts all slice bounds up front.
-        unsafe { linear_chunk_avx2(x, rows, lin, dst) };
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn linear_chunk_avxvnni(
+    x: &[f32],
+    rows: usize,
+    lin: &Linear,
+    inp_pad4: usize,
+    w_q: &[i8],
+    w_s: &[f32],
+    w_zp: &[i32],
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    if rows == 0 || lin.out == 0 {
         return;
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        linear_chunk_wasm(x, rows, lin, dst);
+    let inp = lin.inp;
+    let out_dim = lin.out;
+    let tiles = lin.out_pad / 16;
+    let k_blocks = inp_pad4 / 4;
+    assert!(
+        x.len() >= rows * inp
+            && w_q.len() >= lin.out_pad * inp_pad4
+            && w_s.len() >= lin.out_pad
+            && w_zp.len() >= lin.out_pad
+            && lin.b.len() >= lin.out_pad
+            && dst.len() >= rows * out_dim
+    );
+
+    let mut x_q = vec![128u8; rows * inp_pad4];
+    let mut x_s = vec![0f32; rows];
+    for r in 0..rows {
+        let xr = &x[r * inp..(r + 1) * inp];
+        let mut max_abs = 0f32;
+        for &v in xr {
+            max_abs = max_abs.max(v.abs());
+        }
+        if max_abs > 0.0 {
+            let inv = 127.0 / max_abs;
+            x_s[r] = max_abs / 127.0;
+            let dst_r = &mut x_q[r * inp_pad4..r * inp_pad4 + inp];
+            for k in 0..inp {
+                dst_r[k] = ((xr[k] * inv).round().clamp(-127.0, 127.0) as i32 + 128) as u8;
+            }
+        }
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        linear_chunk_scalar(x, rows, lin, dst);
+
+    let xq_base = x_q.as_ptr();
+    let wq_base = w_q.as_ptr();
+    let ws_base = w_s.as_ptr();
+    let zp_base = w_zp.as_ptr();
+    let b_base = lin.b.as_ptr();
+    let dst_base = dst.as_mut_ptr();
+    let tile_stride = k_blocks * 64;
+
+    let mut r_block = 0usize;
+    while r_block < rows {
+        let r_end = (r_block + 96).min(rows);
+        for tile in 0..tiles {
+            let c = tile * 16;
+            let rem = out_dim - c;
+            let full_tile = rem >= 16;
+            let w_tile = wq_base.add(tile * tile_stride);
+            let ws0 = _mm256_loadu_ps(ws_base.add(c));
+            let ws1 = _mm256_loadu_ps(ws_base.add(c + 8));
+            let zp0 = _mm256_loadu_si256(zp_base.add(c) as *const __m256i);
+            let zp1 = _mm256_loadu_si256(zp_base.add(c + 8) as *const __m256i);
+            let b0 = _mm256_loadu_ps(b_base.add(c));
+            let b1 = _mm256_loadu_ps(b_base.add(c + 8));
+
+            let mut r = r_block;
+            while r + 4 <= r_end {
+                let (mut a0, mut c0) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let (mut a1, mut c1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let (mut a2, mut c2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let (mut a3, mut c3) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let xp0 = xq_base.add(r * inp_pad4);
+                let xp1 = xq_base.add((r + 1) * inp_pad4);
+                let xp2 = xq_base.add((r + 2) * inp_pad4);
+                let xp3 = xq_base.add((r + 3) * inp_pad4);
+                for kb in 0..k_blocks {
+                    let wp = w_tile.add(kb * 64);
+                    let w0 = _mm256_loadu_si256(wp as *const __m256i);
+                    let w1 = _mm256_loadu_si256(wp.add(32) as *const __m256i);
+                    let x0 = _mm256_set1_epi32(*(xp0.add(kb * 4) as *const i32));
+                    a0 = _mm256_dpbusd_avx_epi32(a0, x0, w0);
+                    c0 = _mm256_dpbusd_avx_epi32(c0, x0, w1);
+                    let x1 = _mm256_set1_epi32(*(xp1.add(kb * 4) as *const i32));
+                    a1 = _mm256_dpbusd_avx_epi32(a1, x1, w0);
+                    c1 = _mm256_dpbusd_avx_epi32(c1, x1, w1);
+                    let x2 = _mm256_set1_epi32(*(xp2.add(kb * 4) as *const i32));
+                    a2 = _mm256_dpbusd_avx_epi32(a2, x2, w0);
+                    c2 = _mm256_dpbusd_avx_epi32(c2, x2, w1);
+                    let x3 = _mm256_set1_epi32(*(xp3.add(kb * 4) as *const i32));
+                    a3 = _mm256_dpbusd_avx_epi32(a3, x3, w0);
+                    c3 = _mm256_dpbusd_avx_epi32(c3, x3, w1);
+                }
+                for (i, (lo, hi)) in [(a0, c0), (a1, c1), (a2, c2), (a3, c3)].into_iter().enumerate() {
+                    let xs = _mm256_set1_ps(x_s[r + i]);
+                    let o0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(lo, zp0)), _mm256_mul_ps(xs, ws0), b0);
+                    let o1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(hi, zp1)), _mm256_mul_ps(xs, ws1), b1);
+                    let dp = dst_base.add((r + i) * out_dim + c);
+                    if full_tile {
+                        _mm256_storeu_ps(dp, o0);
+                        _mm256_storeu_ps(dp.add(8), o1);
+                    } else {
+                        let mut tmp = [0f32; 16];
+                        _mm256_storeu_ps(tmp.as_mut_ptr(), o0);
+                        _mm256_storeu_ps(tmp.as_mut_ptr().add(8), o1);
+                        std::ptr::copy_nonoverlapping(tmp.as_ptr(), dp, rem);
+                    }
+                }
+                r += 4;
+            }
+            while r < r_end {
+                let (mut a0, mut c0) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let xp0 = xq_base.add(r * inp_pad4);
+                for kb in 0..k_blocks {
+                    let wp = w_tile.add(kb * 64);
+                    let w0 = _mm256_loadu_si256(wp as *const __m256i);
+                    let w1 = _mm256_loadu_si256(wp.add(32) as *const __m256i);
+                    let x0 = _mm256_set1_epi32(*(xp0.add(kb * 4) as *const i32));
+                    a0 = _mm256_dpbusd_avx_epi32(a0, x0, w0);
+                    c0 = _mm256_dpbusd_avx_epi32(c0, x0, w1);
+                }
+                let xs = _mm256_set1_ps(x_s[r]);
+                let o0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(a0, zp0)), _mm256_mul_ps(xs, ws0), b0);
+                let o1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(c0, zp1)), _mm256_mul_ps(xs, ws1), b1);
+                let dp = dst_base.add(r * out_dim + c);
+                if full_tile {
+                    _mm256_storeu_ps(dp, o0);
+                    _mm256_storeu_ps(dp.add(8), o1);
+                } else {
+                    let mut tmp = [0f32; 16];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), o0);
+                    _mm256_storeu_ps(tmp.as_mut_ptr().add(8), o1);
+                    std::ptr::copy_nonoverlapping(tmp.as_ptr(), dp, rem);
+                }
+                r += 1;
+            }
+        }
+        r_block = r_end;
+    }
+}
+
+#[inline(always)]
+fn linear_chunk(x: &[f32], rows: usize, lin: &Linear, dst: &mut [f32]) {
+    match &lin.weights {
+        #[cfg(target_arch = "x86_64")]
+        LinearWeights::Vnni { inp_pad4, w_q, w_s, w_zp } => {
+            // SAFETY: LinearWeights::Vnni is only constructed when AVX2+FMA+AVX-VNNI are detected.
+            unsafe { linear_chunk_avxvnni(x, rows, lin, *inp_pad4, w_q, w_s, w_zp, dst) };
+        }
+        LinearWeights::F32(w) => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                // SAFETY: AVX2+FMA availability checked above; linear_chunk_avx2 asserts all slice bounds up front.
+                unsafe { linear_chunk_avx2(x, rows, lin, w, dst) };
+                return;
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                linear_chunk_wasm(x, rows, lin, w, dst);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                linear_chunk_scalar(x, rows, lin, w, dst);
+            }
+        }
     }
 }
 
@@ -952,15 +1421,43 @@ fn apply_rope(v: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-fn feed_residual(layer: &TransformerLayer, x: &mut [f32], n: usize, threads: usize) {
-    let normed = layer.norm2.forward(x);
-    let mut hidden = layer.feed0.forward(&normed, n, threads);
-    for v in &mut hidden {
+#[derive(Default)]
+struct LayerScratch {
+    normed: Vec<f32>,
+    qkv: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    projected: Vec<f32>,
+    hidden: Vec<f32>,
+}
+
+fn ensure_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() != len {
+        buf.resize(len, 0.0);
+    }
+}
+
+fn feed_residual(
+    layer: &TransformerLayer,
+    x: &mut [f32],
+    n: usize,
+    threads: usize,
+    scratch: &mut LayerScratch,
+) {
+    let d = layer.norm2.w.len();
+    ensure_len(&mut scratch.normed, n * d);
+    layer.norm2.forward_into(x, &mut scratch.normed);
+    ensure_len(&mut scratch.hidden, n * layer.feed0.out);
+    layer.feed0.forward_into(&scratch.normed, n, &mut scratch.hidden, threads);
+    for v in &mut scratch.hidden {
         let r = v.max(0.0);
         *v = r * r;
     }
-    let delta = layer.feed2.forward(&hidden, n, threads);
-    for (dst, &src) in x.iter_mut().zip(&delta) {
+    ensure_len(&mut scratch.projected, n * d);
+    layer.feed2.forward_into(&scratch.hidden, n, &mut scratch.projected, threads);
+    for (dst, &src) in x.iter_mut().zip(&scratch.projected) {
         *dst += src;
     }
 }
@@ -972,24 +1469,31 @@ fn prepare_qkv(
     n: usize,
     rope: Option<(&[f32], &[f32])>,
     threads: usize,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    scratch: &mut LayerScratch,
+) {
     let d = layer.norm1.w.len();
     let h = layer.heads;
     let s = layer.head_dim;
     let half = s / 2;
-    let normed = layer.norm1.forward(x);
-    let qkv = layer.qkv.forward(&normed, n, threads);
-    let mut q = vec![0f32; h * n * s];
-    let mut k = vec![0f32; h * n * s];
-    let mut v = vec![0f32; h * n * s];
-    for pos in 0..n {
-        let base = pos * 3 * d;
-        for head in 0..h {
-            let off = (head * n + pos) * s;
-            let h_off = head * s;
-            let q_dst = &mut q[off..off + s];
-            let k_dst = &mut k[off..off + s];
-            let v_dst = &mut v[off..off + s];
+    ensure_len(&mut scratch.normed, n * d);
+    layer.norm1.forward_into(x, &mut scratch.normed);
+    ensure_len(&mut scratch.qkv, n * 3 * d);
+    layer.qkv.forward_into(&scratch.normed, n, &mut scratch.qkv, threads);
+    ensure_len(&mut scratch.q, h * n * s);
+    ensure_len(&mut scratch.k, h * n * s);
+    ensure_len(&mut scratch.v, h * n * s);
+    let qkv = &scratch.qkv;
+    let q = &mut scratch.q;
+    let k = &mut scratch.k;
+    let v = &mut scratch.v;
+    let run_head = |head: usize, q_head: &mut [f32], k_head: &mut [f32], v_head: &mut [f32]| {
+        let h_off = head * s;
+        for pos in 0..n {
+            let base = pos * 3 * d;
+            let off = pos * s;
+            let q_dst = &mut q_head[off..off + s];
+            let k_dst = &mut k_head[off..off + s];
+            let v_dst = &mut v_head[off..off + s];
             layer
                 .q_norm
                 .forward_into(&qkv[base + h_off..base + h_off + s], q_dst);
@@ -1003,24 +1507,132 @@ fn prepare_qkv(
                 apply_rope(k_dst, &cos[r_off..r_off + half], &sin[r_off..r_off + half]);
             }
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if threads > 1 && n >= 256 && h > 1 {
+        let stride = n * s;
+        std::thread::scope(|scope| {
+            for (head, ((qh, kh), vh)) in q
+                .chunks_mut(stride)
+                .zip(k.chunks_mut(stride))
+                .zip(v.chunks_mut(stride))
+                .enumerate()
+            {
+                scope.spawn(move || run_head(head, qh, kh, vh));
+            }
+        });
+    } else {
+        let stride = n * s;
+        for (head, ((qh, kh), vh)) in q
+            .chunks_mut(stride)
+            .zip(k.chunks_mut(stride))
+            .zip(v.chunks_mut(stride))
+            .enumerate()
+        {
+            run_head(head, qh, kh, vh);
+        }
     }
-    (q, k, v)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let stride = n * s;
+        for (head, ((qh, kh), vh)) in q
+            .chunks_mut(stride)
+            .zip(k.chunks_mut(stride))
+            .zip(v.chunks_mut(stride))
+            .enumerate()
+        {
+            run_head(head, qh, kh, vh);
+        }
+    }
 }
 
 /// Half-window for Construct self-attention (`2 * 256 + 1 = 513` neighbor nodes), bounding long statutes to O(h * W).
 const CONSTRUCT_WINDOW: usize = 256;
 
+struct TreeAttnBias<'a> {
+    nodes: &'a super::trees::Nodes<'a>,
+    latest: &'a [Option<usize>],
+    emb: &'a Embedding,
+}
+
+#[inline(always)]
+fn exp_sum_scalar(scores: &mut [f32], top: f32) -> f32 {
+    let mut total = 0.0f32;
+    for sc in scores {
+        let e = (*sc - top).exp();
+        *sc = e;
+        total += e;
+    }
+    total
+}
+
+/// 8-wide AVX2 `exp(x - top)` + sum for softmax (`x - top <= 0`).
+/// Uses range reduction `z = k * ln(2) + r` with degree-5 minimax polynomial (< 1e-6 rel err).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sum_avx2(scores: &mut [f32], top: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let len = scores.len();
+    let ptr = scores.as_mut_ptr();
+    let v_top = _mm256_set1_ps(top);
+    let v_min = _mm256_set1_ps(-87.336544f32);
+    let v_log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let v_ln2_hi = _mm256_set1_ps(0.693359375f32);
+    let v_ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
+    let c5 = _mm256_set1_ps(1.9875691500e-4f32);
+    let c4 = _mm256_set1_ps(1.3981999507e-3f32);
+    let c3 = _mm256_set1_ps(8.3334519073e-3f32);
+    let c2 = _mm256_set1_ps(4.1665795894e-2f32);
+    let c1 = _mm256_set1_ps(1.6666665459e-1f32);
+    let c0 = _mm256_set1_ps(5.0000001201e-1f32);
+    let v_one = _mm256_set1_ps(1.0f32);
+    let v_bias = _mm256_set1_epi32(127);
+
+    let mut v_sum = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let x_raw = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), v_top);
+        let in_range = _mm256_cmp_ps(x_raw, v_min, _CMP_GT_OQ);
+        let x = _mm256_max_ps(x_raw, v_min);
+        let kf = _mm256_round_ps(_mm256_mul_ps(x, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let r = _mm256_fnmadd_ps(kf, v_ln2_lo, _mm256_fnmadd_ps(kf, v_ln2_hi, x));
+        let mut p = _mm256_fmadd_ps(c5, r, c4);
+        p = _mm256_fmadd_ps(p, r, c3);
+        p = _mm256_fmadd_ps(p, r, c2);
+        p = _mm256_fmadd_ps(p, r, c1);
+        p = _mm256_fmadd_ps(p, r, c0);
+        p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, v_one));
+        let ki = _mm256_cvtps_epi32(kf);
+        let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, v_bias), 23));
+        let e = _mm256_and_ps(_mm256_mul_ps(p, pow2), in_range);
+        _mm256_storeu_ps(ptr.add(i), e);
+        v_sum = _mm256_add_ps(v_sum, e);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(v_sum, 1);
+    let lo = _mm256_castps256_ps128(v_sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut total = _mm_cvtss_f32(s1);
+    while i < len {
+        let e = (*ptr.add(i) - top).exp();
+        *ptr.add(i) = e;
+        total += e;
+        i += 1;
+    }
+    total
+}
+
 macro_rules! full_attn_body {
     (
         $row_start:expr, $rows:expr, $n:expr, $h:expr, $s:expr, $d:expr, $scale:expr,
-        $q:expr, $k:expr, $v:expr, $window:expr, $dst_chunk:expr, $dot:expr, $fmadd:expr
+        $q:expr, $k:expr, $v:expr, $window:expr, $tree_bias:expr, $dst_chunk:expr, $dot:expr, $fmadd:expr, $exp_sum:expr
     ) => {{
         let cap = $window.map_or($n, |w| (2 * w + 1).min($n));
         let mut scores = vec![0f32; cap];
-        for head in 0..$h {
-            let qh = &$q[head * $n * $s..(head + 1) * $n * $s];
-            let kh = &$k[head * $n * $s..(head + 1) * $n * $s];
-            let vh = &$v[head * $n * $s..(head + 1) * $n * $s];
+        if let Some(tb) = $tree_bias {
+            let mut tb_buf = vec![0f32; cap * $h];
             for r in 0..$rows {
                 let i = $row_start + r;
                 let (lo, hi) = match $window {
@@ -1028,28 +1640,72 @@ macro_rules! full_attn_body {
                     _ => (0, $n),
                 };
                 let len = hi - lo;
-                let qi = &qh[i * $s..(i + 1) * $s];
-                let mut top = f32::NEG_INFINITY;
+                tb_buf[..len * $h].fill(0.0);
                 for (idx, j) in (lo..hi).enumerate() {
-                    let sc = $dot(qi, &kh[j * $s..(j + 1) * $s]) * $scale;
-                    scores[idx] = sc;
-                    if sc > top {
-                        top = sc;
+                    let codes = super::trees::Scores::pair_codes(tb.nodes, tb.latest, i, j);
+                    let row_b = &mut tb_buf[idx * $h..(idx + 1) * $h];
+                    for code in codes {
+                        let emb_row = tb.emb.row(code as i64);
+                        for head in 0..$h {
+                            row_b[head] += emb_row[head];
+                        }
                     }
                 }
-                let mut total = 0.0f32;
-                for sc in &mut scores[..len] {
-                    let e = (*sc - top).exp();
-                    *sc = e;
-                    total += e;
+                for head in 0..$h {
+                    let qh = &$q[head * $n * $s..(head + 1) * $n * $s];
+                    let kh = &$k[head * $n * $s..(head + 1) * $n * $s];
+                    let vh = &$v[head * $n * $s..(head + 1) * $n * $s];
+                    let qi = &qh[i * $s..(i + 1) * $s];
+                    let mut top = f32::NEG_INFINITY;
+                    for (idx, j) in (lo..hi).enumerate() {
+                        let sc = $dot(qi, &kh[j * $s..(j + 1) * $s]) * $scale + tb_buf[idx * $h + head];
+                        scores[idx] = sc;
+                        if sc > top {
+                            top = sc;
+                        }
+                    }
+                    let total = $exp_sum(&mut scores[..len], top);
+                    let inv = total.recip();
+                    let dst = &mut $dst_chunk[r * $d + head * $s..r * $d + (head + 1) * $s];
+                    for (idx, &w) in scores[..len].iter().enumerate() {
+                        let p = w * inv;
+                        if p != 0.0 {
+                            let vj = &vh[(lo + idx) * $s..(lo + idx + 1) * $s];
+                            $fmadd(dst, vj, p);
+                        }
+                    }
                 }
-                let inv = total.recip();
-                let dst = &mut $dst_chunk[r * $d + head * $s..r * $d + (head + 1) * $s];
-                for (idx, &w) in scores[..len].iter().enumerate() {
-                    let p = w * inv;
-                    if p != 0.0 {
-                        let vj = &vh[(lo + idx) * $s..(lo + idx + 1) * $s];
-                        $fmadd(dst, vj, p);
+            }
+        } else {
+            for head in 0..$h {
+                let qh = &$q[head * $n * $s..(head + 1) * $n * $s];
+                let kh = &$k[head * $n * $s..(head + 1) * $n * $s];
+                let vh = &$v[head * $n * $s..(head + 1) * $n * $s];
+                for r in 0..$rows {
+                    let i = $row_start + r;
+                    let (lo, hi) = match $window {
+                        Some(w) if $n > 2 * w + 1 => (i.saturating_sub(w), (i + w + 1).min($n)),
+                        _ => (0, $n),
+                    };
+                    let len = hi - lo;
+                    let qi = &qh[i * $s..(i + 1) * $s];
+                    let mut top = f32::NEG_INFINITY;
+                    for (idx, j) in (lo..hi).enumerate() {
+                        let sc = $dot(qi, &kh[j * $s..(j + 1) * $s]) * $scale;
+                        scores[idx] = sc;
+                        if sc > top {
+                            top = sc;
+                        }
+                    }
+                    let total = $exp_sum(&mut scores[..len], top);
+                    let inv = total.recip();
+                    let dst = &mut $dst_chunk[r * $d + head * $s..r * $d + (head + 1) * $s];
+                    for (idx, &w) in scores[..len].iter().enumerate() {
+                        let p = w * inv;
+                        if p != 0.0 {
+                            let vj = &vh[(lo + idx) * $s..(lo + idx + 1) * $s];
+                            $fmadd(dst, vj, p);
+                        }
                     }
                 }
             }
@@ -1072,6 +1728,7 @@ unsafe fn full_attn_chunk_avx2(
     k: &[f32],
     v: &[f32],
     window: Option<usize>,
+    tree_bias: Option<&TreeAttnBias<'_>>,
     dst_chunk: &mut [f32],
 ) {
     full_attn_body!(
@@ -1086,9 +1743,11 @@ unsafe fn full_attn_chunk_avx2(
         k,
         v,
         window,
+        tree_bias,
         dst_chunk,
         dot4_avx2,
-        fmadd_scaled_avx2
+        fmadd_scaled_avx2,
+        exp_sum_avx2
     );
 }
 
@@ -1105,6 +1764,7 @@ fn full_attn_chunk(
     k: &[f32],
     v: &[f32],
     window: Option<usize>,
+    tree_bias: Option<&TreeAttnBias<'_>>,
     dst_chunk: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
@@ -1112,7 +1772,7 @@ fn full_attn_chunk(
         // SAFETY: AVX2+FMA availability checked above.
         unsafe {
             full_attn_chunk_avx2(
-                row_start, rows, n, h, s, d, scale, q, k, v, window, dst_chunk,
+                row_start, rows, n, h, s, d, scale, q, k, v, window, tree_bias, dst_chunk,
             );
         }
         return;
@@ -1130,6 +1790,7 @@ fn full_attn_chunk(
         k,
         v,
         window,
+        tree_bias,
         dst_chunk,
         dot4_wasm,
         fmadd_scaled_wasm
@@ -1147,9 +1808,11 @@ fn full_attn_chunk(
         k,
         v,
         window,
+        tree_bias,
         dst_chunk,
         dot4_scalar,
-        fmadd_scaled_scalar
+        fmadd_scaled_scalar,
+        exp_sum_scalar
     );
 }
 
@@ -1160,14 +1823,17 @@ fn run_full_layer(
     n: usize,
     rope: Option<(&[f32], &[f32])>,
     window: Option<usize>,
+    tree_bias: Option<&TreeAttnBias<'_>>,
     threads: usize,
+    scratch: &mut LayerScratch,
 ) {
     let d = layer.norm1.w.len();
     let h = layer.heads;
     let s = layer.head_dim;
     let scale = (s as f32).sqrt().recip();
-    let (q, k, v) = prepare_qkv(layer, x, n, rope, threads);
-    let mut attn = vec![0f32; n * d];
+    prepare_qkv(layer, x, n, rope, threads, scratch);
+    ensure_len(&mut scratch.attn, n * d);
+    scratch.attn.fill(0.0);
     let eff_span = window.map_or(n, |w| (2 * w + 1).min(n));
     #[cfg(not(target_arch = "wasm32"))]
     let workers = if threads > 1 && n >= 128 && n * eff_span >= 16_384 {
@@ -1178,31 +1844,39 @@ fn run_full_layer(
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
         let chunk_rows = n.div_ceil(workers);
+        let (q_ref, k_ref, v_ref) = (&scratch.q, &scratch.k, &scratch.v);
         std::thread::scope(|scope| {
-            for (t, out_chunk) in attn.chunks_mut(chunk_rows * d).enumerate() {
+            for (t, out_chunk) in scratch.attn.chunks_mut(chunk_rows * d).enumerate() {
                 let row_start = t * chunk_rows;
                 let rows = out_chunk.len() / d;
-                let (q_ref, k_ref, v_ref) = (&q, &k, &v);
                 scope.spawn(move || {
                     full_attn_chunk(
-                        row_start, rows, n, h, s, d, scale, q_ref, k_ref, v_ref, window, out_chunk,
+                        row_start, rows, n, h, s, d, scale, q_ref, k_ref, v_ref, window,
+                        tree_bias, out_chunk,
                     );
                 });
             }
         });
     } else {
-        full_attn_chunk(0, n, n, h, s, d, scale, &q, &k, &v, window, &mut attn);
+        full_attn_chunk(
+            0, n, n, h, s, d, scale, &scratch.q, &scratch.k, &scratch.v, window, tree_bias,
+            &mut scratch.attn,
+        );
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = eff_span;
-        full_attn_chunk(0, n, n, h, s, d, scale, &q, &k, &v, window, &mut attn);
+        full_attn_chunk(
+            0, n, n, h, s, d, scale, &scratch.q, &scratch.k, &scratch.v, window, tree_bias,
+            &mut scratch.attn,
+        );
     }
-    let projected = layer.out.forward(&attn, n, threads);
-    for (dst, &src) in x.iter_mut().zip(&projected) {
+    ensure_len(&mut scratch.projected, n * d);
+    layer.out.forward_into(&scratch.attn, n, &mut scratch.projected, threads);
+    for (dst, &src) in x.iter_mut().zip(&scratch.projected) {
         *dst += src;
     }
-    feed_residual(layer, x, n, threads);
+    feed_residual(layer, x, n, threads, scratch);
 }
 
 /// Precompute 2D relative layout features `[B * blk * 3*blk, 7]` and validity mask for `SpatialBlockLayer`.
@@ -1297,7 +1971,7 @@ fn spatial_window_features(
 macro_rules! block_attn_body {
     (
         $b_start:expr, $b_end:expr, $n:expr, $blk:expr, $blocks:expr, $h:expr, $s:expr, $d:expr,
-        $scale:expr, $q:expr, $k:expr, $v:expr, $bias:expr, $seen:expr, $dst_chunk:expr, $dot:expr, $fmadd:expr
+        $scale:expr, $q:expr, $k:expr, $v:expr, $bias:expr, $seen:expr, $dst_chunk:expr, $dot:expr, $fmadd:expr, $exp_sum:expr
     ) => {{
         let kw = 3 * $blk;
         let mut scores = vec![0f32; kw];
@@ -1436,12 +2110,7 @@ macro_rules! block_attn_body {
                         }
                     }
                     if top.is_finite() {
-                        let mut total = 0.0f32;
-                        for sc in &mut scores {
-                            let e = (*sc - top).exp();
-                            *sc = e;
-                            total += e;
-                        }
+                        let total = $exp_sum(&mut scores, top);
                         let inv = total.recip();
                         let dst = &mut $dst_chunk[local_row * $d + head * $s..local_row * $d + (head + 1) * $s];
                         if has_prev {
@@ -1510,7 +2179,8 @@ unsafe fn block_attn_chunk_avx2(
         seen,
         dst_chunk,
         dot4_avx2,
-        fmadd_scaled_avx2
+        fmadd_scaled_avx2,
+        exp_sum_avx2
     );
 }
 
@@ -1580,7 +2250,8 @@ fn block_attn_chunk(
         seen,
         dst_chunk,
         dot4_scalar,
-        fmadd_scaled_scalar
+        fmadd_scaled_scalar,
+        exp_sum_scalar
     );
 }
 
@@ -1594,6 +2265,7 @@ fn run_block_layer(
     feats: Option<&[f32]>,
     seen: &[bool],
     threads: usize,
+    scratch: &mut LayerScratch,
 ) {
     let d = layer.norm1.w.len();
     let h = layer.heads;
@@ -1601,7 +2273,7 @@ fn run_block_layer(
     let scale = (s as f32).sqrt().recip();
     let kw = 3 * blk;
     let blocks = n / blk;
-    let (q, k, v) = prepare_qkv(layer, x, n, Some(rope), threads);
+    prepare_qkv(layer, x, n, Some(rope), threads, scratch);
 
     let bias = layer.spatial_bias.as_ref().zip(feats).map(|(sb, f)| {
         let f_dim = sb.inp;
@@ -1631,7 +2303,8 @@ fn run_block_layer(
         b
     });
 
-    let mut attn = vec![0f32; n * d];
+    ensure_len(&mut scratch.attn, n * d);
+    scratch.attn.fill(0.0);
     let bias_ref = bias.as_deref();
     #[cfg(not(target_arch = "wasm32"))]
     let workers = if threads > 1 && blocks >= 16 {
@@ -1642,11 +2315,11 @@ fn run_block_layer(
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
         let chunk_blocks = blocks.div_ceil(workers);
+        let (q_ref, k_ref, v_ref) = (&scratch.q, &scratch.k, &scratch.v);
         std::thread::scope(|scope| {
-            for (t, out_chunk) in attn.chunks_mut(chunk_blocks * blk * d).enumerate() {
+            for (t, out_chunk) in scratch.attn.chunks_mut(chunk_blocks * blk * d).enumerate() {
                 let b_start = t * chunk_blocks;
                 let b_end = b_start + out_chunk.len() / (blk * d);
-                let (q_ref, k_ref, v_ref) = (&q, &k, &v);
                 scope.spawn(move || {
                     block_attn_chunk(
                         b_start, b_end, n, blk, blocks, h, s, d, scale, q_ref, k_ref, v_ref,
@@ -1657,18 +2330,21 @@ fn run_block_layer(
         });
     } else {
         block_attn_chunk(
-            0, blocks, n, blk, blocks, h, s, d, scale, &q, &k, &v, bias_ref, seen, &mut attn,
+            0, blocks, n, blk, blocks, h, s, d, scale, &scratch.q, &scratch.k, &scratch.v,
+            bias_ref, seen, &mut scratch.attn,
         );
     }
     #[cfg(target_arch = "wasm32")]
     block_attn_chunk(
-        0, blocks, n, blk, blocks, h, s, d, scale, &q, &k, &v, bias_ref, seen, &mut attn,
+        0, blocks, n, blk, blocks, h, s, d, scale, &scratch.q, &scratch.k, &scratch.v, bias_ref,
+        seen, &mut scratch.attn,
     );
-    let projected = layer.out.forward(&attn, n, threads);
-    for (dst, &src) in x.iter_mut().zip(&projected) {
+    ensure_len(&mut scratch.projected, n * d);
+    layer.out.forward_into(&scratch.attn, n, &mut scratch.projected, threads);
+    for (dst, &src) in x.iter_mut().zip(&scratch.projected) {
         *dst += src;
     }
-    feed_residual(layer, x, n, threads);
+    feed_residual(layer, x, n, threads, scratch);
 }
 
 #[inline(always)]
@@ -1721,11 +2397,22 @@ impl Net {
     /// Load DOC neural weights from safetensors tensors according to `meta`.
     pub fn from_tensors(tensors: &HashMap<String, Tensor>, meta: &Meta) -> Result<Self, String> {
         let templates_layers = meta.template_layers_or(tensors);
+        let page_layers = (0..)
+            .take_while(|i| tensors.contains_key(&format!("pages.encoder.{i}.norm1.w")))
+            .count();
         let order_layers = meta.order_layers_or(tensors);
         let tree_layers = meta.tree_layers_or(tensors);
+        let tok_seq = tensors
+            .contains_key("detect.tok_seq.proj.w_q")
+            .then(|| TokenSeqNet::load(tensors, "detect.tok_seq"))
+            .transpose()?;
+        if meta.tok_seq_dim > 0 && tok_seq.as_ref().is_none_or(|t| t.hidden != meta.tok_seq_dim) {
+            return Err(format!("doc.safetensors tok_seq_dim={} mismatch", meta.tok_seq_dim));
+        }
         let detect = DetectNet {
             text0: Linear::load(tensors, "detect.text.0")?,
             text2: LayerNorm::load(tensors, "detect.text.2")?,
+            tok_seq,
             pos0: Linear::load(tensors, "detect.position.0")?,
             pos2: Linear::load(tensors, "detect.position.2")?,
             pos4: LayerNorm::load(tensors, "detect.position.4")?,
@@ -1735,8 +2422,8 @@ impl Net {
             decided0: Linear::load(tensors, "detect.decided.0")?,
             decided2: LayerNorm::load(tensors, "detect.decided.2")?,
             fuse: Linear::load(tensors, "detect.fuse")?,
-            pre: TransformerLayer::load(tensors, "detect.pre", true)?,
-            post: TransformerLayer::load(tensors, "detect.post", true)?,
+            pre: Meta::load_detect_stack(tensors, "detect.pre")?,
+            post: Meta::load_detect_stack(tensors, "detect.post")?,
             trans_geom0: Linear::load(tensors, "detect.trans_geom.0")?,
             trans_geom2: Linear::load(tensors, "detect.trans_geom.2")?,
             trans_fuse0: LayerNorm::load(tensors, "detect.trans_fuse.0")?,
@@ -1751,10 +2438,18 @@ impl Net {
             pred_r0: Linear::load(tensors, "detect.predecessor.r.0")?,
             pred_r2: Linear::load(tensors, "detect.predecessor.r.2")?,
             role: Linear::load(tensors, "detect.role")?,
+            role_crf: tensors.get("detect.role_crf").map(Tensor::f32s),
+            role_crf_start: tensors.get("detect.role_crf_start").map(Tensor::f32s),
             flags: Linear::load(tensors, "detect.flags")?,
             table_col: Linear::load(tensors, "detect.table_col")?,
             speaker: Linear::load(tensors, "detect.speaker")?,
         };
+        if meta.has_role_crf
+            && (detect.role_crf.as_ref().is_none_or(|t| t.len() != meta.classes * meta.classes)
+                || detect.role_crf_start.as_ref().is_none_or(|t| t.len() != meta.classes))
+        {
+            return Err("doc.safetensors missing or mismatched detect.role_crf tensors".to_owned());
+        }
         let templates = TemplatesNet {
             row0: Linear::load(tensors, "templates.row.0")?,
             row2: LayerNorm::load(tensors, "templates.row.2")?,
@@ -1765,6 +2460,40 @@ impl Net {
             back0: Linear::load(tensors, "templates.back.0")?,
             back1: LayerNorm::load(tensors, "templates.back.1")?,
         };
+        let pages = (page_layers > 0)
+            .then(|| PagesNet::load(tensors, page_layers))
+            .transpose()?;
+        if meta.page_layers > 0 && pages.as_ref().is_none_or(|p| p.encoder.len() != meta.page_layers) {
+            return Err(format!("doc.safetensors page_layers={} mismatch", meta.page_layers));
+        }
+        let doc_ctx = tensors
+            .contains_key("order.doc_ctx.0.w")
+            .then(|| DocCtxNet::load(tensors))
+            .transpose()?;
+        if meta.order_doc_ctx && doc_ctx.is_none() {
+            return Err("doc.safetensors missing order.doc_ctx tensors".to_owned());
+        }
+        let global_blocks_layers = (0..)
+            .take_while(|i| tensors.contains_key(&format!("order.global_blocks.encoder.{i}.norm1.w")))
+            .count();
+        let global_blocks = (global_blocks_layers > 0)
+            .then(|| GlobalBlocksNet::load(tensors, global_blocks_layers))
+            .transpose()?;
+        if meta.order_global_layers > 0
+            && global_blocks.as_ref().is_none_or(|g| g.encoder.len() != meta.order_global_layers)
+        {
+            return Err(format!(
+                "doc.safetensors order_global_layers={} mismatch",
+                meta.order_global_layers
+            ));
+        }
+        let geom = tensors
+            .contains_key("order.geom.w_q")
+            .then(|| Linear::load(tensors, "order.geom"))
+            .transpose()?;
+        if meta.order_geom && geom.is_none() {
+            return Err("doc.safetensors missing order.geom tensors".to_owned());
+        }
         let far_of = |name: &str| meta.order_far.get(name).copied().unwrap_or(0.0);
         let order = OrderNet {
             pool0: Linear::load(tensors, "order.pool.0")?,
@@ -1772,9 +2501,12 @@ impl Net {
             role0: Embedding::load(tensors, "order.role.0")?,
             role2: LayerNorm::load(tensors, "order.role.2")?,
             fuse: Linear::load(tensors, "order.fuse")?,
+            geom,
             encoder: (0..order_layers)
                 .map(|i| TransformerLayer::load(tensors, &format!("order.encoder.{i}"), false))
                 .collect::<Result<Vec<_>, _>>()?,
+            doc_ctx,
+            global_blocks,
             goes_on: PairHeadNet::load(tensors, "order.goes_on", meta.order_link_dim, far_of("goes_on"))?,
             note_of: PairHeadNet::load(tensors, "order.note_of", meta.order_link_dim, far_of("note_of"))?,
             successor: PairHeadNet::load(tensors, "order.successor", meta.order_link_dim, far_of("successor"))?,
@@ -1785,19 +2517,33 @@ impl Net {
         Ok(Self {
             detect,
             templates,
+            pages,
             order,
             headings: ConstructNet::load(tensors, "headings", tree_layers)?,
             bodies: ConstructNet::load(tensors, "bodies", tree_layers)?,
         })
     }
 
-    /// Run Detect (`pre -> templates -> post -> refine`) and line-head projections over `l_pad` padded lines,
+    pub fn has_tok_seq(&self) -> bool {
+        self.detect.tok_seq.is_some()
+    }
+
+    pub fn role_crf(&self) -> Option<(&[f32], &[f32])> {
+        self.detect
+            .role_crf
+            .as_deref()
+            .zip(self.detect.role_crf_start.as_deref())
+    }
+
+    /// Run Detect (`pre -> templates + pages -> post -> refine`) and line-head projections over `l_pad` padded lines,
     /// returning unpadded `n`-line outputs.
     #[allow(clippy::too_many_arguments)]
     pub fn run_detect(
         &self,
         features: &[f32],
         text: &[f32],
+        tok_vecs: &[f32],
+        tok_counts: &[usize],
         boxes: &[f32],
         pages: &[i64],
         anchors: &[i64],
@@ -1816,6 +2562,12 @@ impl Net {
         let mut txt = det.text0.forward(text, l_pad, threads);
         relu(&mut txt);
         det.text2.forward_inplace(&mut txt);
+        if let Some(ref ts) = det.tok_seq {
+            let ts_delta = ts.forward(tok_vecs, tok_counts, n, d, threads);
+            for (dst, &src) in txt[..n * d].iter_mut().zip(&ts_delta) {
+                *dst += src;
+            }
+        }
 
         let mut pos_in = Vec::with_capacity(l_pad * 6);
         for b in boxes.chunks_exact(4) {
@@ -1854,18 +2606,22 @@ impl Net {
         drop((txt, pos, lk, dec, cat));
 
         let blk = meta.line_block.max(1);
-        let (cos, sin) = rotary(l_pad, det.pre.head_dim);
+        let (cos, sin) = rotary(l_pad, det.pre[0].head_dim);
         let (feats, seen_2d) = spatial_window_features(valid, boxes, pages, blk);
-        run_block_layer(
-            &det.pre,
-            &mut u,
-            l_pad,
-            blk,
-            (&cos, &sin),
-            Some(&feats),
-            &seen_2d,
-            threads,
-        );
+        let mut scratch = LayerScratch::default();
+        for layer in &det.pre {
+            run_block_layer(
+                layer,
+                &mut u,
+                l_pad,
+                blk,
+                (&cos, &sin),
+                Some(&feats),
+                &seen_2d,
+                threads,
+                &mut scratch,
+            );
+        }
 
         // Templates: scatter-mean over valid lines, transform stylesheet nodes, scatter back.
         let mut t_sum = vec![0f32; num_templates * d];
@@ -1896,8 +2652,57 @@ impl Net {
             *dst += src;
         }
         for layer in &self.templates.encoder {
-            run_full_layer(layer, &mut t_node, num_templates, None, None, threads);
+            run_full_layer(layer, &mut t_node, num_templates, None, None, None, threads, &mut scratch);
         }
+        let page_delta = self.pages.as_ref().filter(|_| n > 0).map(|pnet| {
+            let mut uniq_pages: Vec<i64> = pages[..n].to_vec();
+            uniq_pages.sort_unstable();
+            uniq_pages.dedup();
+            let num_pages = uniq_pages.len();
+            let mut band_sum = vec![0.0f32; num_pages * 3 * d];
+            let mut band_cnt = vec![0.0f32; num_pages * 3];
+            let mut line_slot = Vec::with_capacity(n);
+            for i in 0..n {
+                let uid = uniq_pages.binary_search(&pages[i]).expect("page in uniq");
+                let ym = 0.5 * (boxes[i * 4 + 1] + boxes[i * 4 + 3]);
+                let band = if ym < 0.15 { 0 } else if ym > 0.85 { 2 } else { 1 };
+                let slot = uid * 3 + band;
+                line_slot.push(slot);
+                band_cnt[slot] += 1.0;
+                let dst = &mut band_sum[slot * d..(slot + 1) * d];
+                let src = &u[i * d..(i + 1) * d];
+                for c in 0..d {
+                    dst[c] += src[c];
+                }
+            }
+            for (slot, &cnt) in band_cnt.iter().enumerate() {
+                let inv = cnt.max(1.0).recip();
+                for v in &mut band_sum[slot * d..(slot + 1) * d] {
+                    *v *= inv;
+                }
+            }
+            let mut p_nodes = pnet.in_proj0.forward(&band_sum, num_pages, threads);
+            relu(&mut p_nodes);
+            pnet.in_proj2.forward_inplace(&mut p_nodes);
+            let (p_cos, p_sin) = rotary(num_pages, pnet.encoder[0].head_dim);
+            let mut p_scratch = LayerScratch::default();
+            for layer in &pnet.encoder {
+                run_full_layer(
+                    layer,
+                    &mut p_nodes,
+                    num_pages,
+                    Some((&p_cos, &p_sin)),
+                    None,
+                    None,
+                    threads,
+                    &mut p_scratch,
+                );
+            }
+            pnet.back0.forward_inplace(&mut p_nodes);
+            let p_back = pnet.back1.forward(&p_nodes, num_pages, threads);
+            (p_back, line_slot)
+        });
+
         let mut t_back = self.templates.back0.forward(&t_node, num_templates, threads);
         self.templates.back1.forward_inplace(&mut t_back);
         for i in 0..l_pad {
@@ -1908,17 +2713,29 @@ impl Net {
                 dst[c] += src[c];
             }
         }
+        if let Some((p_back, line_slot)) = page_delta {
+            for (i, &slot) in line_slot.iter().enumerate() {
+                let dst = &mut u[i * d..(i + 1) * d];
+                let src = &p_back[slot * d..(slot + 1) * d];
+                for c in 0..d {
+                    dst[c] += src[c];
+                }
+            }
+        }
 
-        run_block_layer(
-            &det.post,
-            &mut u,
-            l_pad,
-            blk,
-            (&cos, &sin),
-            Some(&feats),
-            &seen_2d,
-            threads,
-        );
+        for layer in &det.post {
+            run_block_layer(
+                layer,
+                &mut u,
+                l_pad,
+                blk,
+                (&cos, &sin),
+                Some(&feats),
+                &seen_2d,
+                threads,
+                &mut scratch,
+            );
+        }
 
         // Consecutive same-page transition refinement over real lines 0..n (matches `Detect.refine`).
         let mut geom = vec![0f32; n * 12];
@@ -2063,6 +2880,7 @@ impl Net {
         threads: usize,
     ) -> OrderOut {
         let d = meta.d;
+        let od = meta.order_d();
         let ord = &self.order;
         let k = line_region.len();
         let mut pooled = vec![0f32; padded * d];
@@ -2098,22 +2916,63 @@ impl Net {
             }
         }
 
-        let mut role_emb = vec![0f32; padded * d];
+        let mut role_emb = vec![0f32; padded * od];
         for (i, &r) in region_roles.iter().enumerate() {
-            role_emb[i * d..(i + 1) * d].copy_from_slice(ord.role0.row(r));
+            role_emb[i * od..(i + 1) * od].copy_from_slice(ord.role0.row(r));
         }
         relu(&mut role_emb);
         ord.role2.forward_inplace(&mut role_emb);
 
-        let mut fuse_in = Vec::with_capacity(padded * 4 * d);
+        let mut fuse_in = Vec::with_capacity(padded * (3 * d + od));
         for i in 0..padded {
             fuse_in.extend_from_slice(&opener[i * d..(i + 1) * d]);
             fuse_in.extend_from_slice(&closer[i * d..(i + 1) * d]);
             fuse_in.extend_from_slice(&pooled[i * d..(i + 1) * d]);
-            fuse_in.extend_from_slice(&role_emb[i * d..(i + 1) * d]);
+            fuse_in.extend_from_slice(&role_emb[i * od..(i + 1) * od]);
         }
         let mut regions = ord.fuse.forward(&fuse_in, padded, threads);
         drop((pooled, role_emb, fuse_in));
+
+        if let Some(ref geom_lin) = ord.geom {
+            let mut geom_feats = vec![0.0f32; padded * 8];
+            for i in 0..padded {
+                if !region_valid[i] {
+                    continue;
+                }
+                let bx0 = region_boxes[i * 4];
+                let by0 = region_boxes[i * 4 + 1];
+                let bx1 = region_boxes[i * 4 + 2];
+                let by1 = region_boxes[i * 4 + 3];
+                let same_p = i > 0
+                    && region_valid[i - 1]
+                    && region_pages[i] >= 0
+                    && region_pages[i] == region_pages[i - 1];
+                let same_n = i + 1 < padded
+                    && region_valid[i + 1]
+                    && region_pages[i] >= 0
+                    && region_pages[i] == region_pages[i + 1];
+                let dst = &mut geom_feats[i * 8..(i + 1) * 8];
+                dst[0] = bx0;
+                dst[1] = by0;
+                dst[2] = bx1;
+                dst[3] = by1;
+                dst[4] = (by1 - by0).max(0.0);
+                dst[5] = (bx1 - bx0).max(0.0);
+                dst[6] = if same_p { 1.0 } else { 0.0 };
+                dst[7] = if same_n { 1.0 } else { 0.0 };
+            }
+            let g_emb = geom_lin.forward(&geom_feats, padded, threads);
+            for (i, &ok) in region_valid.iter().enumerate() {
+                if !ok {
+                    continue;
+                }
+                let dst = &mut regions[i * od..(i + 1) * od];
+                let src = &g_emb[i * od..(i + 1) * od];
+                for c in 0..od {
+                    dst[c] += src[c];
+                }
+            }
+        }
 
         let blk = meta.order_block.max(1);
         let blocks = padded / blk;
@@ -2131,7 +2990,9 @@ impl Net {
             }
         }
         let (cos, sin) = rotary(padded, ord.encoder[0].head_dim);
-        for layer in &ord.encoder {
+        let mid = ord.encoder.len() / 2;
+        let mut scratch = LayerScratch::default();
+        for (li, layer) in ord.encoder.iter().enumerate() {
             run_block_layer(
                 layer,
                 &mut regions,
@@ -2141,7 +3002,115 @@ impl Net {
                 None,
                 &block_seen,
                 threads,
+                &mut scratch,
             );
+            if li + 1 == mid {
+                if let Some(ref doc_ctx) = ord.doc_ctx {
+                    let valid_cnt = region_valid.iter().filter(|&&v| v).count();
+                    if valid_cnt > 0 {
+                        let mut summary = vec![0.0f32; 2 * od];
+                        summary[od..2 * od].fill(-1e9f32);
+                        for (i, &ok) in region_valid.iter().enumerate() {
+                            if !ok {
+                                continue;
+                            }
+                            let row = &regions[i * od..(i + 1) * od];
+                            for c in 0..od {
+                                summary[c] += row[c];
+                                if row[c] > summary[od + c] {
+                                    summary[od + c] = row[c];
+                                }
+                            }
+                        }
+                        let inv = (valid_cnt as f32).recip();
+                        for c in 0..od {
+                            summary[c] *= inv;
+                        }
+                        doc_ctx.ln0.forward_inplace(&mut summary);
+                        let mut h = doc_ctx.lin1.forward(&summary, 1, 1);
+                        silu(&mut h);
+                        let delta = doc_ctx.lin3.forward(&h, 1, 1);
+                        for (i, &ok) in region_valid.iter().enumerate() {
+                            if !ok {
+                                continue;
+                            }
+                            let dst = &mut regions[i * od..(i + 1) * od];
+                            for c in 0..od {
+                                dst[c] += delta[c];
+                            }
+                        }
+                    }
+                }
+                if let Some(ref gb) = ord.global_blocks {
+                    let mut blk_cnt = vec![0.0f32; blocks];
+                    let mut blk_sum = vec![0.0f32; blocks * 2 * od];
+                    for b in 0..blocks {
+                        blk_sum[b * 2 * od + od..b * 2 * od + 2 * od].fill(-1e9f32);
+                    }
+                    for (i, &ok) in region_valid.iter().enumerate() {
+                        if !ok {
+                            continue;
+                        }
+                        let b = i / blk;
+                        blk_cnt[b] += 1.0;
+                        let row = &regions[i * od..(i + 1) * od];
+                        let dst = &mut blk_sum[b * 2 * od..(b + 1) * 2 * od];
+                        for c in 0..od {
+                            dst[c] += row[c];
+                            if row[c] > dst[od + c] {
+                                dst[od + c] = row[c];
+                            }
+                        }
+                    }
+                    let active: Vec<usize> = (0..blocks).filter(|&b| blk_cnt[b] > 0.0).collect();
+                    if !active.is_empty() {
+                        let mut act_in = Vec::with_capacity(active.len() * 2 * od);
+                        for &b in &active {
+                            let inv = blk_cnt[b].recip();
+                            let src = &mut blk_sum[b * 2 * od..(b + 1) * 2 * od];
+                            for c in 0..od {
+                                src[c] *= inv;
+                            }
+                            act_in.extend_from_slice(src);
+                        }
+                        gb.in_ln0.forward_inplace(&mut act_in);
+                        let mut h = gb.in_lin1.forward(&act_in, active.len(), threads);
+                        silu(&mut h);
+                        let mut b_nodes = gb.in_lin3.forward(&h, active.len(), threads);
+                        let (b_cos, b_sin) = rotary(active.len(), gb.encoder[0].head_dim);
+                        for layer in &gb.encoder {
+                            run_full_layer(
+                                layer,
+                                &mut b_nodes,
+                                active.len(),
+                                Some((&b_cos, &b_sin)),
+                                None,
+                                None,
+                                threads,
+                                &mut scratch,
+                            );
+                        }
+                        gb.back_ln0.forward_inplace(&mut b_nodes);
+                        let act_delta = gb.back_lin1.forward(&b_nodes, active.len(), threads);
+                        let mut blk_delta = vec![0.0f32; blocks * od];
+                        for (ai, &b) in active.iter().enumerate() {
+                            blk_delta[b * od..(b + 1) * od]
+                                .copy_from_slice(&act_delta[ai * od..(ai + 1) * od]);
+                        }
+                        for (i, &ok) in region_valid.iter().enumerate() {
+                            if !ok {
+                                continue;
+                            }
+                            let b = i / blk;
+                            let dst = &mut regions[i * od..(i + 1) * od];
+                            let src = &blk_delta[b * od..(b + 1) * od];
+                            for c in 0..od {
+                                dst[c] += src[c];
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let run_pair = |head: &PairHeadNet, pi: &[i64], pj: &[i64], matches: Option<&[bool]>| {
@@ -2236,6 +3205,7 @@ impl Net {
         states: &[f32],
         opener_states: &[f32],
         heading_states: &[f32],
+        nodes: Option<&super::trees::Nodes<'_>>,
         family: &[i64],
         value: &[i64],
         prefix: &[i64],
@@ -2278,7 +3248,19 @@ impl Net {
                     + opener[i * td + c];
             }
         }
+        let latest = tree
+            .attn_bias
+            .as_ref()
+            .zip(nodes)
+            .map(|_| super::trees::Scores::latest_of(family));
+        let tree_bias = tree
+            .attn_bias
+            .as_ref()
+            .zip(nodes)
+            .zip(latest.as_deref())
+            .map(|((emb, nodes), latest)| TreeAttnBias { nodes, latest, emb });
         let (cos, sin) = rotary(h, tree.layers[0].head_dim);
+        let mut scratch = LayerScratch::default();
         for layer in &tree.layers {
             run_full_layer(
                 layer,
@@ -2286,7 +3268,9 @@ impl Net {
                 h,
                 Some((&cos, &sin)),
                 Some(CONSTRUCT_WINDOW),
+                tree_bias.as_ref(),
                 threads,
+                &mut scratch,
             );
         }
         ConstructOut {
@@ -2300,6 +3284,20 @@ impl Net {
 }
 
 impl Meta {
+    fn load_detect_stack(
+        tensors: &HashMap<String, Tensor>,
+        stem: &str,
+    ) -> Result<Vec<TransformerLayer>, String> {
+        if tensors.contains_key(&format!("{stem}.0.norm1.w")) {
+            (0..)
+                .take_while(|i| tensors.contains_key(&format!("{stem}.{i}.norm1.w")))
+                .map(|i| TransformerLayer::load(tensors, &format!("{stem}.{i}"), true))
+                .collect()
+        } else {
+            Ok(vec![TransformerLayer::load(tensors, stem, true)?])
+        }
+    }
+
     fn template_layers_or(&self, tensors: &HashMap<String, Tensor>) -> usize {
         (0..)
             .take_while(|i| tensors.contains_key(&format!("templates.encoder.{i}.norm1.w")))
@@ -2330,3 +3328,4 @@ pub fn softmax_rows(values: &[f32], width: usize) -> Vec<f32> {
         })
         .collect()
 }
+

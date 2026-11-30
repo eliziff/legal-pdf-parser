@@ -166,7 +166,172 @@ fn marker_variants(text: &str) -> Vec<String> {
 
 
 
-/// Each line's features and t0 row, measured over the table both tiers read (`plain`), for the DOC reader.
+/// Compute 0-based `XY-Cut++` reading-order rank for each line on a page by recursively
+/// splitting along wide vertical gaps (`> 1.5 * median_h`) and horizontal column gutters
+/// (`> 0.04 * page.width`), ordering groups top-to-bottom / left-to-right.
+fn xy_cut_ranks(page: &Page) -> Vec<usize> {
+    let n = page.lines.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let median_h = legal_pdf_core::upper_median(
+        page.lines
+            .iter()
+            .map(|l| (l.bbox[3] - l.bbox[1]).max(1.0))
+            .collect(),
+    )
+    .max(6.0);
+    let min_y_gap = 1.5 * median_h;
+    let min_x_gap = (0.04 * page.width.max(1.0)).max(6.0);
+
+    fn split_axis(indices: &[usize], lines: &[Line], y_axis: bool, min_gap: f64) -> Option<Vec<Vec<usize>>> {
+        if indices.len() <= 1 {
+            return None;
+        }
+        let mut sorted = indices.to_vec();
+        let (lo_i, hi_i) = if y_axis { (1, 3) } else { (0, 2) };
+        sorted.sort_by(|&a, &b| {
+            lines[a].bbox[lo_i]
+                .total_cmp(&lines[b].bbox[lo_i])
+                .then_with(|| lines[a].bbox[hi_i].total_cmp(&lines[b].bbox[hi_i]))
+        });
+        let mut groups = Vec::new();
+        let mut cur = vec![sorted[0]];
+        let mut max_end = lines[sorted[0]].bbox[hi_i];
+        for &idx in &sorted[1..] {
+            let start = lines[idx].bbox[lo_i];
+            let end = lines[idx].bbox[hi_i];
+            if start - max_end > min_gap {
+                groups.push(cur);
+                cur = vec![idx];
+                max_end = end;
+            } else {
+                cur.push(idx);
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+        }
+        groups.push(cur);
+        (groups.len() > 1).then_some(groups)
+    }
+
+    fn walk(indices: &mut Vec<usize>, lines: &[Line], min_y_gap: f64, min_x_gap: f64, out: &mut Vec<usize>) {
+        if let Some(bands) = split_axis(indices, lines, true, min_y_gap) {
+            for mut band in bands {
+                walk(&mut band, lines, min_y_gap, min_x_gap, out);
+            }
+            return;
+        }
+        if let Some(cols) = split_axis(indices, lines, false, min_x_gap) {
+            for mut col in cols {
+                walk(&mut col, lines, min_y_gap, min_x_gap, out);
+            }
+            return;
+        }
+        indices.sort_by(|&a, &b| {
+            let ay = ((lines[a].bbox[1] * 0.25).round()) as i64;
+            let by = ((lines[b].bbox[1] * 0.25).round()) as i64;
+            ay.cmp(&by)
+                .then_with(|| lines[a].bbox[0].total_cmp(&lines[b].bbox[0]))
+                .then_with(|| lines[a].bbox[1].total_cmp(&lines[b].bbox[1]))
+        });
+        out.extend_from_slice(indices);
+    }
+
+    let mut all: Vec<usize> = (0..n).collect();
+    let mut order = Vec::with_capacity(n);
+    walk(&mut all, &page.lines, min_y_gap, min_x_gap, &mut order);
+    let mut ranks = vec![0usize; n];
+    for (rank, &idx) in order.iter().enumerate() {
+        ranks[idx] = rank;
+    }
+    ranks
+}
+
+/// Extract per-page painted horizontal/vertical vector rules and non-full-page rectangles (`re`)
+/// once per page for fast line feature extraction.
+struct PageVectors {
+    h_rules: Vec<[f64; 4]>,
+    v_rules: Vec<[f64; 4]>,
+    rects: Vec<[f64; 4]>,
+}
+
+impl PageVectors {
+    fn from_page(page: &Page) -> Self {
+        let mut h_rules = Vec::new();
+        let mut v_rules = Vec::new();
+        let mut rects = Vec::new();
+        let full_area = 0.8 * page.width.max(1.0) * page.height.max(1.0);
+        for region in &page.regions {
+            let [x0, y0, x1, y1] = region.bbox;
+            let (ax0, ay0, ax1, ay1) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+            let rw = (ax1 - ax0).max(0.0);
+            let rh = (ay1 - ay0).max(0.0);
+            if region.kind == "rule" {
+                if rh <= rw * 0.25 {
+                    h_rules.push([ax0, ay0, ax1, ay1]);
+                } else if rw <= rh * 0.25 {
+                    v_rules.push([ax0, ay0, ax1, ay1]);
+                }
+            } else if region.kind == "rect" && rw * rh < full_area {
+                rects.push([ax0, ay0, ax1, ay1]);
+            }
+        }
+        Self { h_rules, v_rules, rects }
+    }
+
+    fn line_features(&self, bbox: [f64; 4]) -> [f64; 6] {
+        let [x0, y0, x1, y1] = bbox;
+        let lw = (x1 - x0).max(1.0);
+        let lh = (y1 - y0).max(1.0);
+        let cx = 0.5 * (x0 + x1);
+        let cy = 0.5 * (y0 + y1);
+
+        let rule_above = self.h_rules.iter().any(|r| {
+            let gap = y0 - r[3];
+            let x_ov = (x1.min(r[2]) - x0.max(r[0])).max(0.0);
+            gap >= -0.25 * lh && gap <= 1.5 * lh && x_ov > 0.3 * lw
+        });
+        let rule_below = self.h_rules.iter().any(|r| {
+            let gap = r[1] - y1;
+            let x_ov = (x1.min(r[2]) - x0.max(r[0])).max(0.0);
+            gap >= -0.25 * lh && gap <= 1.5 * lh && x_ov > 0.3 * lw
+        });
+        let rule_left = self.v_rules.iter().any(|r| {
+            let gap = x0 - r[2];
+            let y_ov = (y1.min(r[3]) - y0.max(r[1])).max(0.0);
+            gap >= -0.5 * lh && gap <= 2.0 * lh && y_ov > 0.3 * lh
+        });
+        let rule_right = self.v_rules.iter().any(|r| {
+            let gap = r[0] - x1;
+            let y_ov = (y1.min(r[3]) - y0.max(r[1])).max(0.0);
+            gap >= -0.5 * lh && gap <= 2.0 * lh && y_ov > 0.3 * lh
+        });
+        let in_rect = self
+            .rects
+            .iter()
+            .any(|r| cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3]);
+        let (ylo, yhi) = (y0 - lh, y1 + lh);
+        let grid_cnt = self
+            .h_rules
+            .iter()
+            .chain(&self.v_rules)
+            .chain(&self.rects)
+            .filter(|r| r[1] <= yhi && r[3] >= ylo)
+            .count();
+        let f = |b: bool| if b { 1.0 } else { 0.0 };
+        [
+            f(rule_above),
+            f(rule_below),
+            f(rule_left),
+            f(rule_right),
+            f(in_rect),
+            (grid_cnt as f64 / 10.0).min(2.0),
+        ]
+    }
+}
+
 /// Each line's features and t0 row, measured over the table both tiers read (`plain`), for the DOC reader.
 pub fn measure(table: &LineTable, pages: &[Page],
     slots: &Slots,
@@ -189,6 +354,8 @@ pub fn measure(table: &LineTable, pages: &[Page],
         HashMap<usize, usize>,
         f64,
         f64,
+        Vec<usize>,
+        PageVectors,
     )> = pages
         .iter()
         .enumerate()
@@ -214,7 +381,15 @@ pub fn measure(table: &LineTable, pages: &[Page],
                     .filter(|w| *w > 0.0)
                     .collect(),
             );
-            (measure, columns, rank, ink, weight)
+            (
+                measure,
+                columns,
+                rank,
+                ink,
+                weight,
+                xy_cut_ranks(page),
+                PageVectors::from_page(page),
+            )
         })
         .collect();
     let off_grid: Vec<usize> = pages
@@ -235,7 +410,7 @@ pub fn measure(table: &LineTable, pages: &[Page],
         let line = slots.line(pages, slot);
         let n_on_page = page.lines.len();
         let index = (at - slots.on(p).start as usize).min(n_on_page.saturating_sub(1));
-        let (measure, columns, rank_of, ink, weight) = &measures[p];
+        let (measure, columns, rank_of, ink, weight, xy_ranks, vectors) = &measures[p];
         let rank = rank_of.get(&index).copied().unwrap_or(0);
         let neighbour = |offset: isize| {
             (rank as isize + offset)
@@ -361,6 +536,18 @@ pub fn measure(table: &LineTable, pages: &[Page],
             wrap.into_iter().for_each(|c| marker[15 + c] = 1.0);
         }
         values.extend(marker);
+        values.extend(vectors.line_features(line.bbox));
+        let xy_rank = xy_ranks.get(index).copied().unwrap_or(0);
+        let xy_jump = if k > 0 && slots.page(order[k - 1]) == p {
+            let prev_at = order[k - 1].index();
+            let prev_idx = (prev_at - slots.on(p).start as usize).min(n_on_page.saturating_sub(1));
+            let prev_xy = xy_ranks.get(prev_idx).copied().unwrap_or(0);
+            flag(xy_rank.abs_diff(prev_xy) > 1)
+        } else {
+            0.0
+        };
+        values.extend([xy_rank as f64 / n_on_page.max(1) as f64, xy_jump]);
+        debug_assert_eq!(values.len(), LINE_FEATURES.len());
         let row = &mut own[k * WIDTH..(k + 1) * WIDTH];
         for (cell, value) in row.iter_mut().zip(&values) {
             *cell = legal_pdf_core::rounded(*value * 1e4) as f32 / 1e4;
@@ -547,6 +734,9 @@ fn unmarked_notes(
                 continue;
             }
             'search: for &k in body {
+                if slots.line(pages, order[k]).source != "ocr" {
+                    continue;
+                }
                 let text = &slots.line(pages, order[k]).text;
                 let place = |start: usize, end: usize| {
                     (
@@ -646,4 +836,70 @@ fn margin_lines(
         }
     }
     (margin_rows, margins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legal_pdf_core::model::Region;
+
+    fn dummy_line(id: &str, bbox: [f64; 4]) -> Line {
+        Line {
+            id: id.to_owned(),
+            bbox,
+            text: id.to_owned(),
+            size: bbox[3] - bbox[1],
+            source: "native".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn xy_cut_ranks_orders_title_two_columns_and_footer() {
+        let page = Page {
+            number: 1,
+            index: 0,
+            width: 612.0,
+            height: 792.0,
+            lines: vec![
+                dummy_line("title", [72.0, 50.0, 540.0, 64.0]),
+                dummy_line("r1", [330.0, 120.0, 540.0, 132.0]),
+                dummy_line("l1", [72.0, 120.0, 270.0, 132.0]),
+                dummy_line("r2", [330.0, 136.0, 540.0, 148.0]),
+                dummy_line("l2", [72.0, 136.0, 270.0, 148.0]),
+                dummy_line("footer", [72.0, 740.0, 540.0, 752.0]),
+            ],
+            text_quality: 1.0,
+            ..Default::default()
+        };
+        let ranks = xy_cut_ranks(&page);
+        // title=0, l1=1, l2=2, r1=3, r2=4, footer=5
+        assert_eq!(ranks, vec![0, 3, 1, 4, 2, 5]);
+    }
+
+    #[test]
+    fn page_vectors_detects_rules_and_shading_rects() {
+        let page = Page {
+            number: 1,
+            index: 0,
+            width: 600.0,
+            height: 800.0,
+            regions: vec![
+                Region { id: "r1".into(), page_index: 0, kind: "rule".into(), line_ids: vec![], bbox: [50.0, 96.0, 300.0, 96.0], reading_order: 0 },
+                Region { id: "r2".into(), page_index: 0, kind: "rule".into(), line_ids: vec![], bbox: [48.0, 96.0, 48.0, 120.0], reading_order: 0 },
+                Region { id: "rc".into(), page_index: 0, kind: "rect".into(), line_ids: vec![], bbox: [48.0, 96.0, 300.0, 120.0], reading_order: 0 },
+                Region { id: "bg".into(), page_index: 0, kind: "rect".into(), line_ids: vec![], bbox: [0.0, 0.0, 595.0, 795.0], reading_order: 0 },
+            ],
+            text_quality: 1.0,
+            ..Default::default()
+        };
+        let pv = PageVectors::from_page(&page);
+        let feats = pv.line_features([60.0, 100.0, 200.0, 112.0]);
+        assert_eq!(feats[0], 1.0); // rule_above
+        assert_eq!(feats[1], 0.0); // rule_below
+        assert_eq!(feats[2], 1.0); // rule_left
+        assert_eq!(feats[3], 0.0); // rule_right
+        assert_eq!(feats[4], 1.0); // in_rect
+        assert!((feats[5] - 0.3).abs() < 1e-6); // 3 nearby vector objects / 10
+    }
 }

@@ -35,7 +35,7 @@ pub struct IndraScratch {
     logits_block: Vec<f32>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(crate) struct PackedQ8 {
     /// Per-4-ic per-8-oc interleaved symmetric `i8` weights:
     /// `[tiles16, inp / 4, 2, 8, 4]` followed by optional `[inp / 4, 8, 4]` tail8.
@@ -46,7 +46,7 @@ pub(crate) struct PackedQ8 {
     w_sum_scaled: Vec<f32>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 impl PackedQ8 {
     fn pack(raw_w: &[f32], out_dim: usize, out_pad: usize, inp: usize) -> Option<Self> {
         if inp < 64 || !inp.is_multiple_of(4) || out_pad < 64 {
@@ -121,7 +121,7 @@ pub(crate) struct PackedLinear {
     pub(crate) b: Vec<f32>,
     pub(crate) out_pad: usize,
     pub(crate) inp: usize,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
     q8: Option<PackedQ8>,
 }
 
@@ -166,18 +166,160 @@ impl PackedLinear {
         }
         let mut b = vec![0.0_f32; out_pad];
         b[..out_dim].copy_from_slice(&raw_b[..out_dim]);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
         let q8 = allow_q8.then(|| PackedQ8::pack(raw_w, out_dim, out_pad, inp)).flatten();
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
         let _ = allow_q8;
         Self {
             w,
             b,
             out_pad,
             inp,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
             q8,
         }
+    }
+
+    pub(crate) fn write_bin(&self, out: &mut Vec<u8>) {
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        let has_q8 = self.q8.is_some();
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+        let has_q8 = false;
+        out.push(u8::from(has_q8));
+        write_u32(out, self.out_pad as u32);
+        write_u32(out, self.inp as u32);
+        write_f32s(out, &self.b);
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        if let Some(ref q8) = self.q8 {
+            write_i8s(out, &q8.w_q);
+            write_f32s(out, &q8.scale_w);
+            write_f32s(out, &q8.w_sum_scaled);
+            return;
+        }
+        write_f32s(out, &self.w);
+    }
+
+    pub(crate) fn read_bin(r: &mut BinReader<'_>) -> Result<Self, String> {
+        let has_q8 = r.read_u8()? != 0;
+        let out_pad = r.read_u32()? as usize;
+        let inp = r.read_u32()? as usize;
+        let b = r.read_f32_vec(out_pad)?;
+        let mat_len = out_pad.checked_mul(inp).ok_or_else(|| "PackedLinear dimensions overflow".to_owned())?;
+        if has_q8 {
+            #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let w_q = r.read_i8_vec(mat_len)?;
+                let scale_w = r.read_f32_vec(out_pad)?;
+                let w_sum_scaled = r.read_f32_vec(out_pad)?;
+                return Ok(Self {
+                    w: Vec::new(),
+                    b,
+                    out_pad,
+                    inp,
+                    q8: Some(PackedQ8 {
+                        w_q,
+                        scale_w,
+                        w_sum_scaled,
+                    }),
+                });
+            }
+            #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+            return Err("packed q8 weights require x86_64 or wasm32 simd128".to_owned());
+        }
+        let w = r.read_f32_vec(mat_len)?;
+        Ok(Self {
+            w,
+            b,
+            out_pad,
+            inp,
+            #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+            q8: None,
+        })
+    }
+}
+
+pub(crate) struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn expect_magic(&mut self, magic: &[u8; 8]) -> Result<(), String> {
+        if self.buf.get(self.pos..self.pos + 8) != Some(magic.as_slice()) {
+            return Err("unexpected packed binary weight header".to_owned());
+        }
+        self.pos += 8;
+        Ok(())
+    }
+
+    pub(crate) fn read_u8(&mut self) -> Result<u8, String> {
+        let &v = self.buf.get(self.pos).ok_or_else(|| "truncated binary weights".to_owned())?;
+        self.pos += 1;
+        Ok(v)
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32, String> {
+        let slice = self.buf.get(self.pos..self.pos + 4).ok_or_else(|| "truncated binary weights".to_owned())?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    }
+
+    pub(crate) fn read_f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    pub(crate) fn read_f32_vec(&mut self, len: usize) -> Result<Vec<f32>, String> {
+        let bytes = len.checked_mul(4).ok_or_else(|| "binary vector length overflow".to_owned())?;
+        let slice = self.buf.get(self.pos..self.pos + bytes).ok_or_else(|| "truncated binary weights".to_owned())?;
+        self.pos += bytes;
+        let mut out = Vec::with_capacity(len);
+        for chunk in slice.chunks_exact(4) {
+            out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn read_i8_vec(&mut self, len: usize) -> Result<Vec<i8>, String> {
+        let slice = self.buf.get(self.pos..self.pos + len).ok_or_else(|| "truncated binary weights".to_owned())?;
+        self.pos += len;
+        Ok(slice.iter().map(|&b| b as i8).collect())
+    }
+
+    pub(crate) fn read_usize_vec(&mut self, len: usize) -> Result<Vec<usize>, String> {
+        let bytes = len.checked_mul(4).ok_or_else(|| "binary index length overflow".to_owned())?;
+        let slice = self.buf.get(self.pos..self.pos + bytes).ok_or_else(|| "truncated binary weights".to_owned())?;
+        self.pos += bytes;
+        let mut out = Vec::with_capacity(len);
+        for chunk in slice.chunks_exact(4) {
+            out.push(u32::from_le_bytes(chunk.try_into().unwrap()) as usize);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn write_f32s(out: &mut Vec<u8>, vals: &[f32]) {
+    out.reserve(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+pub(crate) fn write_i8s(out: &mut Vec<u8>, vals: &[i8]) {
+    out.extend_from_slice(unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len()) });
+}
+
+fn write_usizes(out: &mut Vec<u8>, vals: &[usize]) {
+    out.reserve(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&(v as u32).to_le_bytes());
     }
 }
 
@@ -227,11 +369,110 @@ impl IndraNative {
         Self::from_onnx_bytes_with_q8(&bytes, false)
     }
 
+    /// Load from either pre-packed `INDRA1` binary weights or a raw Indra ONNX protobuf.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.starts_with(b"INDRA1\0\0") {
+            Self::from_packed_bytes(bytes)
+        } else {
+            Self::from_onnx_bytes(bytes)
+        }
+    }
+
+    /// Serialize already-packed weights (using compact `i8` tiles where `q8` is present).
+    pub fn to_packed_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"INDRA1\0\0");
+        write_u32(&mut out, self.channels as u32);
+        write_u32(&mut out, self.vocab_size as u32);
+        self.stem.write_bin(&mut out);
+        write_u32(&mut out, self.blocks.len() as u32);
+        for block in &self.blocks {
+            write_u32(&mut out, block.expand_channels as u32);
+            write_u32(&mut out, block.se_channels as u32);
+            write_f32s(&mut out, &block.dw_w);
+            write_f32s(&mut out, &block.dw_b);
+            block.expand.write_bin(&mut out);
+            block.fc1.write_bin(&mut out);
+            block.fc2.write_bin(&mut out);
+            block.project.write_bin(&mut out);
+        }
+        self.head.write_bin(&mut out);
+        out.push(u8::from(self.shortlist.is_some()));
+        if let Some(ref sl) = self.shortlist {
+            sl.fast.write_bin(&mut out);
+            write_u32(&mut out, sl.fast_ids.len() as u32);
+            write_usizes(&mut out, &sl.fast_ids);
+            sl.tail.write_bin(&mut out);
+            write_u32(&mut out, sl.tail_ids.len() as u32);
+            write_usizes(&mut out, &sl.tail_ids);
+        }
+        out
+    }
+
+    /// Deserialize pre-packed `INDRA1` weights without parsing protobufs or quantizing weights.
+    pub fn from_packed_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = BinReader::new(bytes);
+        r.expect_magic(b"INDRA1\0\0")?;
+        let channels = r.read_u32()? as usize;
+        let vocab_size = r.read_u32()? as usize;
+        let stem = PackedLinear::read_bin(&mut r)?;
+        let n_blocks = r.read_u32()? as usize;
+        let mut blocks = Vec::with_capacity(n_blocks);
+        for _ in 0..n_blocks {
+            let expand_channels = r.read_u32()? as usize;
+            let se_channels = r.read_u32()? as usize;
+            let dw_w = r.read_f32_vec(channels * 9)?;
+            let dw_b = r.read_f32_vec(channels)?;
+            let expand = PackedLinear::read_bin(&mut r)?;
+            let fc1 = PackedLinear::read_bin(&mut r)?;
+            let fc2 = PackedLinear::read_bin(&mut r)?;
+            let project = PackedLinear::read_bin(&mut r)?;
+            blocks.push(BlockWeights {
+                dw_w,
+                dw_b,
+                expand,
+                fc1,
+                fc2,
+                project,
+                expand_channels,
+                se_channels,
+            });
+        }
+        let head = PackedLinear::read_bin(&mut r)?;
+        let has_sl = r.read_u8()? != 0;
+        let shortlist = if has_sl {
+            let fast = PackedLinear::read_bin(&mut r)?;
+            let fast_len = r.read_u32()? as usize;
+            let fast_ids = r.read_usize_vec(fast_len)?;
+            let tail = PackedLinear::read_bin(&mut r)?;
+            let tail_len = r.read_u32()? as usize;
+            let tail_ids = r.read_usize_vec(tail_len)?;
+            Some(ShortlistHead {
+                fast,
+                fast_ids,
+                tail,
+                tail_ids,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            channels,
+            vocab_size,
+            stem,
+            blocks,
+            head,
+            shortlist,
+        })
+    }
+
     /// Parse initializers directly from an Indra ONNX protobuf byte slice, fuse `stem_bn`, and pack weights.
     pub fn from_onnx_bytes(bytes: &[u8]) -> Result<Self, String> {
         #[cfg(target_arch = "x86_64")]
         let allow_q8 = use_int8_gemm();
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let allow_q8 = true;
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
         let allow_q8 = false;
         Self::from_onnx_bytes_with_q8(bytes, allow_q8)
     }
@@ -523,6 +764,23 @@ impl IndraNative {
                 *v = 1.0 / (1.0 + (-*v).exp());
             }
 
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if timesteps >= 2 {
+                if let Some(ref q8) = block.project.q8 {
+                    unsafe {
+                        linear_packed_wasm_q8_impl::<true, false>(
+                            &scratch.exp[..timesteps * e],
+                            timesteps,
+                            Some(&scratch.se_gate[..e]),
+                            &block.project,
+                            q8,
+                            &mut scratch.a[..timesteps * c],
+                        );
+                    }
+                    continue;
+                }
+            }
+
             scale_channels_inplace(&mut scratch.exp[..timesteps * e], timesteps, e, &scratch.se_gate[..e]);
 
             linear_packed::<true, false>(&scratch.exp[..timesteps * e], timesteps, &block.project, &mut scratch.a[..timesteps * c]);
@@ -633,13 +891,71 @@ fn argmax_f32(row: &[f32]) -> (usize, f32) {
     if is_x86_feature_detected!("avx2") {
         return unsafe { argmax_f32_avx2(row) };
     }
-    let mut best_idx = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return unsafe { argmax_f32_wasm(row) };
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in row.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = idx;
+            }
+        }
+        (best_idx, best_val)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn argmax_f32_wasm(row: &[f32]) -> (usize, f32) {
+    use core::arch::wasm32::*;
+    let len = row.len();
+    let ptr = row.as_ptr();
+    let mut best_vals = f32x4_splat(f32::NEG_INFINITY);
+    let mut best_idxs = i32x4(0, 1, 2, 3);
+    let mut cur_idxs = best_idxs;
+    let step = i32x4_splat(4);
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let v = v128_load(ptr.add(i) as *const v128);
+        let gt = f32x4_gt(v, best_vals);
+        best_vals = v128_bitselect(v, best_vals, gt);
+        best_idxs = v128_bitselect(cur_idxs, best_idxs, gt);
+        cur_idxs = i32x4_add(cur_idxs, step);
+        i += 4;
+    }
+    let vals = [
+        f32x4_extract_lane::<0>(best_vals),
+        f32x4_extract_lane::<1>(best_vals),
+        f32x4_extract_lane::<2>(best_vals),
+        f32x4_extract_lane::<3>(best_vals),
+    ];
+    let idxs = [
+        i32x4_extract_lane::<0>(best_idxs) as usize,
+        i32x4_extract_lane::<1>(best_idxs) as usize,
+        i32x4_extract_lane::<2>(best_idxs) as usize,
+        i32x4_extract_lane::<3>(best_idxs) as usize,
+    ];
     let mut best_val = f32::NEG_INFINITY;
-    for (idx, &val) in row.iter().enumerate() {
-        if val > best_val {
-            best_val = val;
+    let mut best_idx = 0usize;
+    for lane in 0..4 {
+        let v = vals[lane];
+        let idx = idxs[lane];
+        if v > best_val || (v == best_val && idx < best_idx) {
+            best_val = v;
             best_idx = idx;
         }
+    }
+    while i < len {
+        let v = *ptr.add(i);
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+        i += 1;
     }
     (best_idx, best_val)
 }
@@ -835,7 +1151,7 @@ fn hardswish_and_channel_sum_wasm(data: &mut [f32], timesteps: usize, channels: 
         while c + 4 <= channels {
             unsafe {
                 let x = v128_load(dp.add(c) as *const v128);
-                let t_clamp = f32x4_min(f32x4_max(f32x4_add(x, three), zero), six);
+                let t_clamp = f32x4_pmin(f32x4_pmax(f32x4_add(x, three), zero), six);
                 let y = f32x4_mul(x, f32x4_mul(t_clamp, sixth));
                 v128_store(dp.add(c) as *mut v128, y);
                 let cur = v128_load(sp.add(c) as *const v128);
@@ -1058,10 +1374,10 @@ fn depthwise_conv1d_k9_wasm(
                     let st = t + k - 4;
                     let sr = sp.add(st * channels + c);
                     let wr = wp.add(k * channels + c);
-                    a0 = f32x4_add(a0, f32x4_mul(v128_load(sr as *const v128), v128_load(wr as *const v128)));
-                    a1 = f32x4_add(a1, f32x4_mul(v128_load(sr.add(4) as *const v128), v128_load(wr.add(4) as *const v128)));
-                    a2 = f32x4_add(a2, f32x4_mul(v128_load(sr.add(8) as *const v128), v128_load(wr.add(8) as *const v128)));
-                    a3 = f32x4_add(a3, f32x4_mul(v128_load(sr.add(12) as *const v128), v128_load(wr.add(12) as *const v128)));
+                    a0 = madd_wasm(v128_load(sr as *const v128), v128_load(wr as *const v128), a0);
+                    a1 = madd_wasm(v128_load(sr.add(4) as *const v128), v128_load(wr.add(4) as *const v128), a1);
+                    a2 = madd_wasm(v128_load(sr.add(8) as *const v128), v128_load(wr.add(8) as *const v128), a2);
+                    a3 = madd_wasm(v128_load(sr.add(12) as *const v128), v128_load(wr.add(12) as *const v128), a3);
                 }
                 v128_store(out_row.add(c) as *mut v128, a0);
                 v128_store(out_row.add(c + 4) as *mut v128, a1);
@@ -1075,12 +1391,10 @@ fn depthwise_conv1d_k9_wasm(
                 let mut acc = v128_load(bp.add(c) as *const v128);
                 for k in k_start..k_end {
                     let st = t + k - 4;
-                    acc = f32x4_add(
+                    acc = madd_wasm(
+                        v128_load(sp.add(st * channels + c) as *const v128),
+                        v128_load(wp.add(k * channels + c) as *const v128),
                         acc,
-                        f32x4_mul(
-                            v128_load(sp.add(st * channels + c) as *const v128),
-                            v128_load(wp.add(k * channels + c) as *const v128),
-                        ),
                     );
                 }
                 v128_store(out_row.add(c) as *mut v128, acc);
@@ -1144,6 +1458,12 @@ pub(crate) fn linear_packed<const ADD_TO_DST: bool, const HARDSWISH: bool>(
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
+        if let Some(ref q8) = lin.q8 {
+            if rows >= 2 || lin.w.is_empty() {
+                unsafe { linear_packed_wasm_q8::<ADD_TO_DST, HARDSWISH>(x, rows, lin, q8, dst) };
+                return;
+            }
+        }
         linear_packed_wasm::<ADD_TO_DST, HARDSWISH>(x, rows, lin, dst);
         return;
     }
@@ -1620,7 +1940,7 @@ unsafe fn linear_packed_avx512<const ADD_TO_DST: bool, const HARDSWISH: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 struct QuantRowScratch {
     x_q: Vec<u8>,
     x_scale: Vec<f32>,
@@ -2202,7 +2522,7 @@ unsafe fn store_wasm<const HARDSWISH: bool>(
 ) {
     use core::arch::wasm32::*;
     let out = if HARDSWISH {
-        let gate = f32x4_min(f32x4_max(f32x4_add(v, three), zero), six);
+        let gate = f32x4_pmin(f32x4_pmax(f32x4_add(v, three), zero), six);
         f32x4_mul(v, f32x4_mul(gate, sixth))
     } else {
         v
@@ -2279,14 +2599,14 @@ fn linear_packed_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
                         let x1 = f32x4_splat(*xp1.add(k));
                         let x2 = f32x4_splat(*xp2.add(k));
                         let x3 = f32x4_splat(*xp3.add(k));
-                        a00 = f32x4_add(a00, f32x4_mul(x0, wv0));
-                        a01 = f32x4_add(a01, f32x4_mul(x0, wv1));
-                        a10 = f32x4_add(a10, f32x4_mul(x1, wv0));
-                        a11 = f32x4_add(a11, f32x4_mul(x1, wv1));
-                        a20 = f32x4_add(a20, f32x4_mul(x2, wv0));
-                        a21 = f32x4_add(a21, f32x4_mul(x2, wv1));
-                        a30 = f32x4_add(a30, f32x4_mul(x3, wv0));
-                        a31 = f32x4_add(a31, f32x4_mul(x3, wv1));
+                        a00 = madd_wasm(x0, wv0, a00);
+                        a01 = madd_wasm(x0, wv1, a01);
+                        a10 = madd_wasm(x1, wv0, a10);
+                        a11 = madd_wasm(x1, wv1, a11);
+                        a20 = madd_wasm(x2, wv0, a20);
+                        a21 = madd_wasm(x2, wv1, a21);
+                        a30 = madd_wasm(x3, wv0, a30);
+                        a31 = madd_wasm(x3, wv1, a31);
                     }
                     store_wasm::<HARDSWISH>(dp0, a00, zero, three, six, sixth);
                     store_wasm::<HARDSWISH>(dp0.add(4), a01, zero, three, six, sixth);
@@ -2318,10 +2638,10 @@ fn linear_packed_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
                 for k in 0..inp {
                     let wp = w_tile.add(k * 16);
                     let x0 = f32x4_splat(*xp0.add(k));
-                    a0 = f32x4_add(a0, f32x4_mul(x0, v128_load(wp as *const v128)));
-                    a1 = f32x4_add(a1, f32x4_mul(x0, v128_load(wp.add(4) as *const v128)));
-                    a2 = f32x4_add(a2, f32x4_mul(x0, v128_load(wp.add(8) as *const v128)));
-                    a3 = f32x4_add(a3, f32x4_mul(x0, v128_load(wp.add(12) as *const v128)));
+                    a0 = madd_wasm(x0, v128_load(wp as *const v128), a0);
+                    a1 = madd_wasm(x0, v128_load(wp.add(4) as *const v128), a1);
+                    a2 = madd_wasm(x0, v128_load(wp.add(8) as *const v128), a2);
+                    a3 = madd_wasm(x0, v128_load(wp.add(12) as *const v128), a3);
                 }
                 store_wasm::<HARDSWISH>(dp0, a0, zero, three, six, sixth);
                 store_wasm::<HARDSWISH>(dp0.add(4), a1, zero, three, six, sixth);
@@ -2374,14 +2694,14 @@ fn linear_packed_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
                     let x1 = f32x4_splat(*xp1.add(k));
                     let x2 = f32x4_splat(*xp2.add(k));
                     let x3 = f32x4_splat(*xp3.add(k));
-                    a00 = f32x4_add(a00, f32x4_mul(x0, wv0));
-                    a01 = f32x4_add(a01, f32x4_mul(x0, wv1));
-                    a10 = f32x4_add(a10, f32x4_mul(x1, wv0));
-                    a11 = f32x4_add(a11, f32x4_mul(x1, wv1));
-                    a20 = f32x4_add(a20, f32x4_mul(x2, wv0));
-                    a21 = f32x4_add(a21, f32x4_mul(x2, wv1));
-                    a30 = f32x4_add(a30, f32x4_mul(x3, wv0));
-                    a31 = f32x4_add(a31, f32x4_mul(x3, wv1));
+                    a00 = madd_wasm(x0, wv0, a00);
+                    a01 = madd_wasm(x0, wv1, a01);
+                    a10 = madd_wasm(x1, wv0, a10);
+                    a11 = madd_wasm(x1, wv1, a11);
+                    a20 = madd_wasm(x2, wv0, a20);
+                    a21 = madd_wasm(x2, wv1, a21);
+                    a30 = madd_wasm(x3, wv0, a30);
+                    a31 = madd_wasm(x3, wv1, a31);
                 }
                 store_wasm::<HARDSWISH>(dp0, a00, zero, three, six, sixth);
                 store_wasm::<HARDSWISH>(dp0.add(4), a01, zero, three, six, sixth);
@@ -2409,8 +2729,8 @@ fn linear_packed_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
                 for k in 0..inp {
                     let wp = w_tail.add(k * 8);
                     let x0 = f32x4_splat(*xp0.add(k));
-                    a0 = f32x4_add(a0, f32x4_mul(x0, v128_load(wp as *const v128)));
-                    a1 = f32x4_add(a1, f32x4_mul(x0, v128_load(wp.add(4) as *const v128)));
+                    a0 = madd_wasm(x0, v128_load(wp as *const v128), a0);
+                    a1 = madd_wasm(x0, v128_load(wp.add(4) as *const v128), a1);
                 }
                 store_wasm::<HARDSWISH>(dp0, a0, zero, three, six, sixth);
                 store_wasm::<HARDSWISH>(dp0.add(4), a1, zero, three, six, sixth);
@@ -2418,6 +2738,428 @@ fn linear_packed_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
             r += 1;
         }
     }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_i8x16_u7x16_wasm(
+    w: core::arch::wasm32::v128,
+    xv: core::arch::wasm32::v128,
+    acc: core::arch::wasm32::v128,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        return i32x4_relaxed_dot_i8x16_i7x16_add(w, xv, acc);
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        let lo = i32x4_dot_i16x8(i16x8_extend_low_i8x16(w), i16x8_extend_low_u8x16(xv));
+        let hi = i32x4_dot_i16x8(i16x8_extend_high_i8x16(w), i16x8_extend_high_u8x16(xv));
+        let even = i32x4_shuffle::<0, 2, 4, 6>(lo, hi);
+        let odd = i32x4_shuffle::<1, 3, 5, 7>(lo, hi);
+        i32x4_add(acc, i32x4_add(even, odd))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub(crate) unsafe fn madd_wasm(
+    a: core::arch::wasm32::v128,
+    b: core::arch::wasm32::v128,
+    c: core::arch::wasm32::v128,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        return f32x4_relaxed_madd(a, b, c);
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        f32x4_add(f32x4_mul(a, b), c)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn quantize_rows_u7_wasm(
+    x: &[f32],
+    rows: usize,
+    inp: usize,
+    gate: Option<*const f32>,
+    scratch: &mut QuantRowScratch,
+) {
+    use core::arch::wasm32::*;
+    scratch.x_q.resize(rows * inp, 0);
+    scratch.x_scale.resize(rows, 0.0);
+    scratch.x_min.resize(rows, 0.0);
+    let zero_ps = f32x4_splat(0.0);
+    let max127_ps = f32x4_splat(127.0);
+    let inf_ps = f32x4_splat(f32::INFINITY);
+    let ninf_ps = f32x4_splat(f32::NEG_INFINITY);
+
+    for r in 0..rows {
+        let xr = x.as_ptr().add(r * inp);
+        let qr = scratch.x_q.as_mut_ptr().add(r * inp);
+        let (mut vmin0, mut vmin1, mut vmin2, mut vmin3) = (inf_ps, inf_ps, inf_ps, inf_ps);
+        let (mut vmax0, mut vmax1, mut vmax2, mut vmax3) = (ninf_ps, ninf_ps, ninf_ps, ninf_ps);
+        let mut k = 0usize;
+        while k + 16 <= inp {
+            let mut v0 = v128_load(xr.add(k) as *const v128);
+            let mut v1 = v128_load(xr.add(k + 4) as *const v128);
+            let mut v2 = v128_load(xr.add(k + 8) as *const v128);
+            let mut v3 = v128_load(xr.add(k + 12) as *const v128);
+            if let Some(gp) = gate {
+                v0 = f32x4_mul(v0, v128_load(gp.add(k) as *const v128));
+                v1 = f32x4_mul(v1, v128_load(gp.add(k + 4) as *const v128));
+                v2 = f32x4_mul(v2, v128_load(gp.add(k + 8) as *const v128));
+                v3 = f32x4_mul(v3, v128_load(gp.add(k + 12) as *const v128));
+            }
+            vmin0 = f32x4_pmin(vmin0, v0);
+            vmin1 = f32x4_pmin(vmin1, v1);
+            vmin2 = f32x4_pmin(vmin2, v2);
+            vmin3 = f32x4_pmin(vmin3, v3);
+            vmax0 = f32x4_pmax(vmax0, v0);
+            vmax1 = f32x4_pmax(vmax1, v1);
+            vmax2 = f32x4_pmax(vmax2, v2);
+            vmax3 = f32x4_pmax(vmax3, v3);
+            k += 16;
+        }
+        let mut vmin = f32x4_pmin(f32x4_pmin(vmin0, vmin1), f32x4_pmin(vmin2, vmin3));
+        let mut vmax = f32x4_pmax(f32x4_pmax(vmax0, vmax1), f32x4_pmax(vmax2, vmax3));
+        while k + 4 <= inp {
+            let mut v = v128_load(xr.add(k) as *const v128);
+            if let Some(gp) = gate {
+                v = f32x4_mul(v, v128_load(gp.add(k) as *const v128));
+            }
+            vmin = f32x4_pmin(vmin, v);
+            vmax = f32x4_pmax(vmax, v);
+            k += 4;
+        }
+        let mlo = f32x4_pmin(vmin, i32x4_shuffle::<2, 3, 0, 1>(vmin, vmin));
+        let mlo2 = f32x4_pmin(mlo, i32x4_shuffle::<1, 0, 3, 2>(mlo, mlo));
+        let min_v = f32x4_extract_lane::<0>(mlo2);
+        let xhi = f32x4_pmax(vmax, i32x4_shuffle::<2, 3, 0, 1>(vmax, vmax));
+        let xhi2 = f32x4_pmax(xhi, i32x4_shuffle::<1, 0, 3, 2>(xhi, xhi));
+        let max_v = f32x4_extract_lane::<0>(xhi2);
+
+        let range = max_v - min_v;
+        scratch.x_min[r] = min_v;
+        if range < 1e-12 {
+            scratch.x_scale[r] = 0.0;
+            std::ptr::write_bytes(qr, 0, inp);
+            continue;
+        }
+        scratch.x_scale[r] = range / 127.0;
+        let inv_scale = 127.0 / range;
+        let vmin_ps = f32x4_splat(min_v);
+        let vinv_ps = f32x4_splat(inv_scale);
+        let mut k = 0usize;
+        while k + 16 <= inp {
+            let mut v0 = v128_load(xr.add(k) as *const v128);
+            let mut v1 = v128_load(xr.add(k + 4) as *const v128);
+            let mut v2 = v128_load(xr.add(k + 8) as *const v128);
+            let mut v3 = v128_load(xr.add(k + 12) as *const v128);
+            if let Some(gp) = gate {
+                v0 = f32x4_mul(v0, v128_load(gp.add(k) as *const v128));
+                v1 = f32x4_mul(v1, v128_load(gp.add(k + 4) as *const v128));
+                v2 = f32x4_mul(v2, v128_load(gp.add(k + 8) as *const v128));
+                v3 = f32x4_mul(v3, v128_load(gp.add(k + 12) as *const v128));
+            }
+            let s0 = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(v0, vmin_ps), vinv_ps), zero_ps), max127_ps);
+            let s1 = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(v1, vmin_ps), vinv_ps), zero_ps), max127_ps);
+            let s2 = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(v2, vmin_ps), vinv_ps), zero_ps), max127_ps);
+            let s3 = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(v3, vmin_ps), vinv_ps), zero_ps), max127_ps);
+            let q32_0 = i32x4_trunc_sat_f32x4(f32x4_nearest(s0));
+            let q32_1 = i32x4_trunc_sat_f32x4(f32x4_nearest(s1));
+            let q32_2 = i32x4_trunc_sat_f32x4(f32x4_nearest(s2));
+            let q32_3 = i32x4_trunc_sat_f32x4(f32x4_nearest(s3));
+            let q16_01 = i16x8_narrow_i32x4(q32_0, q32_1);
+            let q16_23 = i16x8_narrow_i32x4(q32_2, q32_3);
+            let q8 = u8x16_narrow_i16x8(q16_01, q16_23);
+            v128_store(qr.add(k) as *mut v128, q8);
+            k += 16;
+        }
+        while k + 4 <= inp {
+            let mut v = v128_load(xr.add(k) as *const v128);
+            if let Some(gp) = gate {
+                v = f32x4_mul(v, v128_load(gp.add(k) as *const v128));
+            }
+            let scaled = f32x4_pmin(
+                f32x4_pmax(f32x4_mul(f32x4_sub(v, vmin_ps), vinv_ps), zero_ps),
+                max127_ps,
+            );
+            let q32 = i32x4_trunc_sat_f32x4(f32x4_nearest(scaled));
+            let q16 = i16x8_narrow_i32x4(q32, q32);
+            let q8 = u8x16_narrow_i16x8(q16, q16);
+            (qr.add(k) as *mut i32).write_unaligned(i32x4_extract_lane::<0>(q8));
+            k += 4;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dequant_store_wasm<const ADD_TO_DST: bool, const HARDSWISH: bool>(
+    dp: *mut f32,
+    acc: core::arch::wasm32::v128,
+    tot_scale: core::arch::wasm32::v128,
+    bias_adj: core::arch::wasm32::v128,
+    zero: core::arch::wasm32::v128,
+    three: core::arch::wasm32::v128,
+    six: core::arch::wasm32::v128,
+    sixth: core::arch::wasm32::v128,
+) {
+    use core::arch::wasm32::*;
+    let res = madd_wasm(f32x4_convert_i32x4(acc), tot_scale, bias_adj);
+    let val = if ADD_TO_DST {
+        f32x4_add(res, v128_load(dp as *const v128))
+    } else {
+        res
+    };
+    store_wasm::<HARDSWISH>(dp, val, zero, three, six, sixth);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn linear_packed_wasm_q8<const ADD_TO_DST: bool, const HARDSWISH: bool>(
+    x: &[f32],
+    rows: usize,
+    lin: &PackedLinear,
+    q8: &PackedQ8,
+    dst: &mut [f32],
+) {
+    linear_packed_wasm_q8_impl::<ADD_TO_DST, HARDSWISH>(x, rows, None, lin, q8, dst);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn linear_packed_wasm_q8_impl<const ADD_TO_DST: bool, const HARDSWISH: bool>(
+    x: &[f32],
+    rows: usize,
+    gate: Option<&[f32]>,
+    lin: &PackedLinear,
+    q8: &PackedQ8,
+    dst: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    use std::cell::RefCell;
+    thread_local! {
+        static SCRATCH: RefCell<QuantRowScratch> = const {
+            RefCell::new(QuantRowScratch {
+                x_q: Vec::new(),
+                x_scale: Vec::new(),
+                x_min: Vec::new(),
+            })
+        };
+    }
+
+    let inp = lin.inp;
+    let out_pad = lin.out_pad;
+    let k4_count = inp / 4;
+    let tiles16 = out_pad / 16;
+    let has_tail8 = (out_pad & 8) != 0;
+    assert!(x.len() >= rows * inp && dst.len() >= rows * out_pad);
+    if let Some(g) = gate {
+        assert!(g.len() >= inp);
+    }
+
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        quantize_rows_u7_wasm(x, rows, inp, gate.map(|g| g.as_ptr()), &mut scratch);
+
+        let xq_base = scratch.x_q.as_ptr();
+        let x_scale = scratch.x_scale.as_ptr();
+        let x_min = scratch.x_min.as_ptr();
+        let w_base = q8.w_q.as_ptr();
+        let sw_base = q8.scale_w.as_ptr();
+        let ws_base = q8.w_sum_scaled.as_ptr();
+        let b_base = lin.b.as_ptr();
+        let d_base = dst.as_mut_ptr();
+
+        let zero = f32x4_splat(0.0);
+        let three = f32x4_splat(3.0);
+        let six = f32x4_splat(6.0);
+        let sixth = f32x4_splat(HARD_SWISH_SIXTH);
+        let zero_i = i32x4_splat(0);
+
+        for tile in 0..tiles16 {
+            let c = tile * 16;
+            let w_tile = w_base.add(tile * k4_count * 64);
+            let sw0 = v128_load(sw_base.add(c) as *const v128);
+            let sw1 = v128_load(sw_base.add(c + 4) as *const v128);
+            let sw2 = v128_load(sw_base.add(c + 8) as *const v128);
+            let sw3 = v128_load(sw_base.add(c + 12) as *const v128);
+            let ws0 = v128_load(ws_base.add(c) as *const v128);
+            let ws1 = v128_load(ws_base.add(c + 4) as *const v128);
+            let ws2 = v128_load(ws_base.add(c + 8) as *const v128);
+            let ws3 = v128_load(ws_base.add(c + 12) as *const v128);
+            let bv0 = v128_load(b_base.add(c) as *const v128);
+            let bv1 = v128_load(b_base.add(c + 4) as *const v128);
+            let bv2 = v128_load(b_base.add(c + 8) as *const v128);
+            let bv3 = v128_load(b_base.add(c + 12) as *const v128);
+
+            let mut r = 0usize;
+            // 4-row x 8-col sub-tiles with sequential xv loads beat 3x8 and 2x16 in V8 throughput.
+            while r + 4 <= rows {
+                let xp0 = xq_base.add(r * inp);
+                let xp1 = xq_base.add((r + 1) * inp);
+                let xp2 = xq_base.add((r + 2) * inp);
+                let xp3 = xq_base.add((r + 3) * inp);
+                for (half_col, half_bytes, hsw0, hsw1, hws0, hws1, hbv0, hbv1) in [
+                    (0usize, 0usize, sw0, sw1, ws0, ws1, bv0, bv1),
+                    (8usize, 32usize, sw2, sw3, ws2, ws3, bv2, bv3),
+                ] {
+                    let (mut a00, mut a01, mut a10, mut a11) = (zero_i, zero_i, zero_i, zero_i);
+                    let (mut a20, mut a21, mut a30, mut a31) = (zero_i, zero_i, zero_i, zero_i);
+                    for k4 in 0..k4_count {
+                        let wp = w_tile.add(k4 * 64 + half_bytes);
+                        let w0 = v128_load(wp as *const v128);
+                        let w1 = v128_load(wp.add(16) as *const v128);
+                        let xv0 = i32x4_splat((xp0.add(k4 * 4) as *const i32).read_unaligned());
+                        a00 = dot_i8x16_u7x16_wasm(w0, xv0, a00);
+                        a01 = dot_i8x16_u7x16_wasm(w1, xv0, a01);
+                        let xv1 = i32x4_splat((xp1.add(k4 * 4) as *const i32).read_unaligned());
+                        a10 = dot_i8x16_u7x16_wasm(w0, xv1, a10);
+                        a11 = dot_i8x16_u7x16_wasm(w1, xv1, a11);
+                        let xv2 = i32x4_splat((xp2.add(k4 * 4) as *const i32).read_unaligned());
+                        a20 = dot_i8x16_u7x16_wasm(w0, xv2, a20);
+                        a21 = dot_i8x16_u7x16_wasm(w1, xv2, a21);
+                        let xv3 = i32x4_splat((xp3.add(k4 * 4) as *const i32).read_unaligned());
+                        a30 = dot_i8x16_u7x16_wasm(w0, xv3, a30);
+                        a31 = dot_i8x16_u7x16_wasm(w1, xv3, a31);
+                    }
+                    for (ri, (acc0, acc1)) in [(0, (a00, a01)), (1, (a10, a11)), (2, (a20, a21)), (3, (a30, a31))] {
+                        let row = r + ri;
+                        let dp = d_base.add(row * out_pad + c + half_col);
+                        let sx = f32x4_splat(*x_scale.add(row));
+                        let mx = f32x4_splat(*x_min.add(row));
+                        dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp, acc0, f32x4_mul(sx, hsw0), madd_wasm(mx, hws0, hbv0), zero, three, six, sixth);
+                        dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(4), acc1, f32x4_mul(sx, hsw1), madd_wasm(mx, hws1, hbv1), zero, three, six, sixth);
+                    }
+                }
+                r += 4;
+            }
+            while r + 2 <= rows {
+                let xp0 = xq_base.add(r * inp);
+                let xp1 = xq_base.add((r + 1) * inp);
+                let (mut a00, mut a01, mut a02, mut a03) = (zero_i, zero_i, zero_i, zero_i);
+                let (mut a10, mut a11, mut a12, mut a13) = (zero_i, zero_i, zero_i, zero_i);
+
+                for k4 in 0..k4_count {
+                    let wp = w_tile.add(k4 * 64);
+                    let w0 = v128_load(wp as *const v128);
+                    let w1 = v128_load(wp.add(16) as *const v128);
+                    let w2 = v128_load(wp.add(32) as *const v128);
+                    let w3 = v128_load(wp.add(48) as *const v128);
+                    let xv0 = i32x4_splat((xp0.add(k4 * 4) as *const i32).read_unaligned());
+                    let xv1 = i32x4_splat((xp1.add(k4 * 4) as *const i32).read_unaligned());
+                    a00 = dot_i8x16_u7x16_wasm(w0, xv0, a00);
+                    a01 = dot_i8x16_u7x16_wasm(w1, xv0, a01);
+                    a02 = dot_i8x16_u7x16_wasm(w2, xv0, a02);
+                    a03 = dot_i8x16_u7x16_wasm(w3, xv0, a03);
+                    a10 = dot_i8x16_u7x16_wasm(w0, xv1, a10);
+                    a11 = dot_i8x16_u7x16_wasm(w1, xv1, a11);
+                    a12 = dot_i8x16_u7x16_wasm(w2, xv1, a12);
+                    a13 = dot_i8x16_u7x16_wasm(w3, xv1, a13);
+                }
+
+                for (ri, (a0, a1, a2, a3)) in [(0, (a00, a01, a02, a03)), (1, (a10, a11, a12, a13))] {
+                    let row = r + ri;
+                    let dp = d_base.add(row * out_pad + c);
+                    let sx = f32x4_splat(*x_scale.add(row));
+                    let mx = f32x4_splat(*x_min.add(row));
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp, a0, f32x4_mul(sx, sw0), madd_wasm(mx, ws0, bv0), zero, three, six, sixth);
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(4), a1, f32x4_mul(sx, sw1), madd_wasm(mx, ws1, bv1), zero, three, six, sixth);
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(8), a2, f32x4_mul(sx, sw2), madd_wasm(mx, ws2, bv2), zero, three, six, sixth);
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(12), a3, f32x4_mul(sx, sw3), madd_wasm(mx, ws3, bv3), zero, three, six, sixth);
+                }
+                r += 2;
+            }
+
+            while r < rows {
+                let xp0 = xq_base.add(r * inp);
+                let (mut a0, mut a1, mut a2, mut a3) = (zero_i, zero_i, zero_i, zero_i);
+                for k4 in 0..k4_count {
+                    let wp = w_tile.add(k4 * 64);
+                    let xv0 = i32x4_splat((xp0.add(k4 * 4) as *const i32).read_unaligned());
+                    a0 = dot_i8x16_u7x16_wasm(v128_load(wp as *const v128), xv0, a0);
+                    a1 = dot_i8x16_u7x16_wasm(v128_load(wp.add(16) as *const v128), xv0, a1);
+                    a2 = dot_i8x16_u7x16_wasm(v128_load(wp.add(32) as *const v128), xv0, a2);
+                    a3 = dot_i8x16_u7x16_wasm(v128_load(wp.add(48) as *const v128), xv0, a3);
+                }
+                let dp = d_base.add(r * out_pad + c);
+                let sx = f32x4_splat(*x_scale.add(r));
+                let mx = f32x4_splat(*x_min.add(r));
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp, a0, f32x4_mul(sx, sw0), madd_wasm(mx, ws0, bv0), zero, three, six, sixth);
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(4), a1, f32x4_mul(sx, sw1), madd_wasm(mx, ws1, bv1), zero, three, six, sixth);
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(8), a2, f32x4_mul(sx, sw2), madd_wasm(mx, ws2, bv2), zero, three, six, sixth);
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(12), a3, f32x4_mul(sx, sw3), madd_wasm(mx, ws3, bv3), zero, three, six, sixth);
+                r += 1;
+            }
+        }
+
+        if has_tail8 {
+            let c = tiles16 * 16;
+            let w_tail = w_base.add(tiles16 * k4_count * 64);
+            let sw0 = v128_load(sw_base.add(c) as *const v128);
+            let sw1 = v128_load(sw_base.add(c + 4) as *const v128);
+            let ws0 = v128_load(ws_base.add(c) as *const v128);
+            let ws1 = v128_load(ws_base.add(c + 4) as *const v128);
+            let bv0 = v128_load(b_base.add(c) as *const v128);
+            let bv1 = v128_load(b_base.add(c + 4) as *const v128);
+
+            let mut r = 0usize;
+            while r + 4 <= rows {
+                let xp0 = xq_base.add(r * inp);
+                let xp1 = xq_base.add((r + 1) * inp);
+                let xp2 = xq_base.add((r + 2) * inp);
+                let xp3 = xq_base.add((r + 3) * inp);
+                let (mut a00, mut a01, mut a10, mut a11) = (zero_i, zero_i, zero_i, zero_i);
+                let (mut a20, mut a21, mut a30, mut a31) = (zero_i, zero_i, zero_i, zero_i);
+                for k4 in 0..k4_count {
+                    let wp = w_tail.add(k4 * 32);
+                    let w0 = v128_load(wp as *const v128);
+                    let w1 = v128_load(wp.add(16) as *const v128);
+                    let xv0 = i32x4_splat((xp0.add(k4 * 4) as *const i32).read_unaligned());
+                    let xv1 = i32x4_splat((xp1.add(k4 * 4) as *const i32).read_unaligned());
+                    let xv2 = i32x4_splat((xp2.add(k4 * 4) as *const i32).read_unaligned());
+                    let xv3 = i32x4_splat((xp3.add(k4 * 4) as *const i32).read_unaligned());
+                    a00 = dot_i8x16_u7x16_wasm(w0, xv0, a00);
+                    a01 = dot_i8x16_u7x16_wasm(w1, xv0, a01);
+                    a10 = dot_i8x16_u7x16_wasm(w0, xv1, a10);
+                    a11 = dot_i8x16_u7x16_wasm(w1, xv1, a11);
+                    a20 = dot_i8x16_u7x16_wasm(w0, xv2, a20);
+                    a21 = dot_i8x16_u7x16_wasm(w1, xv2, a21);
+                    a30 = dot_i8x16_u7x16_wasm(w0, xv3, a30);
+                    a31 = dot_i8x16_u7x16_wasm(w1, xv3, a31);
+                }
+                for (ri, (acc0, acc1)) in [(0, (a00, a01)), (1, (a10, a11)), (2, (a20, a21)), (3, (a30, a31))] {
+                    let row = r + ri;
+                    let dp = d_base.add(row * out_pad + c);
+                    let sx = f32x4_splat(*x_scale.add(row));
+                    let mx = f32x4_splat(*x_min.add(row));
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp, acc0, f32x4_mul(sx, sw0), madd_wasm(mx, ws0, bv0), zero, three, six, sixth);
+                    dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(4), acc1, f32x4_mul(sx, sw1), madd_wasm(mx, ws1, bv1), zero, three, six, sixth);
+                }
+                r += 4;
+            }
+            while r < rows {
+                let xp0 = xq_base.add(r * inp);
+                let (mut a0, mut a1) = (zero_i, zero_i);
+                for k4 in 0..k4_count {
+                    let wp = w_tail.add(k4 * 32);
+                    let xv0 = i32x4_splat((xp0.add(k4 * 4) as *const i32).read_unaligned());
+                    a0 = dot_i8x16_u7x16_wasm(v128_load(wp as *const v128), xv0, a0);
+                    a1 = dot_i8x16_u7x16_wasm(v128_load(wp.add(16) as *const v128), xv0, a1);
+                }
+                let dp = d_base.add(r * out_pad + c);
+                let sx = f32x4_splat(*x_scale.add(r));
+                let mx = f32x4_splat(*x_min.add(r));
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp, a0, f32x4_mul(sx, sw0), madd_wasm(mx, ws0, bv0), zero, three, six, sixth);
+                dequant_store_wasm::<ADD_TO_DST, HARDSWISH>(dp.add(4), a1, f32x4_mul(sx, sw1), madd_wasm(mx, ws1, bv1), zero, three, six, sixth);
+                r += 1;
+            }
+        }
+    });
 }
 
 // ============================================================================
@@ -2745,6 +3487,17 @@ pub mod wasm_abi {
         }
     }
 
+    pub(crate) unsafe fn pack_into_wasm(packed: &[u8], out_len: *mut usize) -> *mut u8 {
+        let len = packed.len();
+        let out_ptr = alloc(len);
+        if out_ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        std::ptr::copy_nonoverlapping(packed.as_ptr(), out_ptr, len);
+        *out_len = len;
+        out_ptr
+    }
+
     #[no_mangle]
     pub extern "C" fn indra_load(ptr: *const u8, len: usize) -> usize {
         if ptr.is_null() || len == 0 {
@@ -2752,12 +3505,28 @@ pub mod wasm_abi {
         }
         // SAFETY: caller provides `len` readable bytes allocated in linear memory.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        match IndraNative::from_onnx_bytes(bytes) {
+        match IndraNative::from_bytes(bytes) {
             Ok(model) => Box::into_raw(Box::new(WasmIndra {
                 model,
                 scratch: IndraScratch::default(),
             })) as usize,
             Err(_) => 0,
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn indra_pack(ptr: *const u8, len: usize, out_len: *mut usize) -> *mut u8 {
+        if ptr.is_null() || len == 0 || out_len.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: caller provides `len` readable bytes and a writable `out_len` slot in linear memory.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        match IndraNative::from_bytes(bytes) {
+            Ok(model) => {
+                let packed = model.to_packed_bytes();
+                unsafe { pack_into_wasm(&packed, out_len) }
+            }
+            Err(_) => std::ptr::null_mut(),
         }
     }
 

@@ -1,4 +1,5 @@
 mod asset;
+pub mod cache;
 mod error;
 pub mod model;
 pub mod parallel;
@@ -10,8 +11,12 @@ mod ort_backend;
 mod ort_runtime;
 #[cfg(feature = "render")]
 pub mod render;
+#[cfg(feature = "fs-cache")]
 mod storage;
 pub use asset::{canonical_file, pack_file, provider_asset_sha256, required_path};
+pub use cache::{decode_gzip_packed, encode_gzip_packed, CacheKind, NoopCache, ParseCache};
+#[cfg(feature = "fs-cache")]
+pub use cache::{default_cache_dir, touch_cache, FsCache};
 pub use error::{Error, FailureKind, Result};
 pub use legal_structure_model::{lever, AuthoritySource, AuthorityTextUnit, SourceMapping};
 pub use model::*;
@@ -21,7 +26,13 @@ pub use ort_backend::OrtBackend;
 #[cfg(feature = "ort-runtime")]
 #[doc(hidden)]
 pub use ort_runtime::init as init_ort_runtime;
-pub use storage::{read_gzip_json, read_gzip_packed, unpack, write_gzip_json, write_gzip_packed};
+#[cfg(feature = "fs-cache")]
+pub use storage::{read_gzip_json, read_gzip_packed, write_atomic_bytes, write_gzip_json, write_gzip_packed};
+
+/// Value kept by `encode_gzip_packed`, inflated.
+pub fn unpack<T: serde::de::DeserializeOwned>(packed: &[u8]) -> std::result::Result<T, rmp_serde::decode::Error> {
+    rmp_serde::from_slice(packed)
+}
 
 
 /// The regular expression `pattern`, compiled once, at its first use (the caller depends on `regex`).

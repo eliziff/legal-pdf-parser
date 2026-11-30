@@ -1,6 +1,6 @@
 //! The structure graph's nodes from the parse: its paragraphs and headings.
 
-use super::{heading_marker_alone_re, heading_marker_re};
+use super::{heading_marker_alone_re, heading_marker_keyword_alone_re, heading_marker_re};
 use crate::model::Decided;
 use crate::text::text_index::{source_membership, PdfTextIndex};
 use legal_pdf_core::{Error, Result};
@@ -9,17 +9,18 @@ use legal_structure_model::{Derivation, NodeKind, ScalarRange, StructureNode};
 use std::collections::BTreeMap;
 
 /// A heading's printed number, its first line `line` starting at `start` in the text and the heading holding `lines`
-/// lines: before its title on that line, or that whole line where the number stands alone over its title ("II." over
-/// "Background Facts").
+/// lines: before its title on that line, a standalone keyword marker ("Recommendation 2.1"), or that whole line
+/// where a bare number stands alone over its title ("II." over "Background Facts").
 pub fn heading_marker(start: usize, line: &str, lines: usize) -> Option<ScalarRange> {
-    let found = heading_marker_re()
+    let caps = heading_marker_re()
         .captures(line)
+        .or_else(|| heading_marker_keyword_alone_re().captures(line))
         .or_else(|| {
             (lines > 1)
                 .then(|| heading_marker_alone_re().captures(line))
                 .flatten()
-        })?
-        .get(1)?;
+        })?;
+    let found = caps.get(1).or_else(|| caps.get(2))?;
     Some(ScalarRange {
         start: start + utf16_len(&line[..found.start()]),
         end: start + utf16_len(&line[..found.end()]),
@@ -217,4 +218,32 @@ pub fn table_nodes<'a>(
         }
     }
     Ok(nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heading_marker;
+    use legal_structure_model::ScalarRange;
+
+    #[test]
+    fn heading_marker_matches_dash_and_keyword_headings() {
+        assert_eq!(
+            heading_marker(10, "I\u{2013}Background", 1),
+            Some(ScalarRange { start: 10, end: 11 })
+        );
+        assert_eq!(
+            heading_marker(0, "II\u{2013}Preliminary Objection", 1),
+            Some(ScalarRange { start: 0, end: 2 })
+        );
+        assert_eq!(
+            heading_marker(0, "Recommendation 2.1", 1),
+            Some(ScalarRange { start: 0, end: 18 })
+        );
+        assert_eq!(heading_marker(0, "E-Discovery", 1), None);
+        assert_eq!(heading_marker(0, "II.", 1), None);
+        assert_eq!(
+            heading_marker(0, "II.", 2),
+            Some(ScalarRange { start: 0, end: 3 })
+        );
+    }
 }
