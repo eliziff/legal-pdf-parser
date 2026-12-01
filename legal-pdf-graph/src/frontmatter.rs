@@ -4,7 +4,7 @@ use crate::headings::looks_like_doc_author_byline;
 use crate::post_passes::{collect_node_relations, is_running_head, node_pages, node_text_str};
 use crate::text::text_index::PdfTextIndex;
 use legal_structure_model::{DocumentStructure, NodeKind, PrimaryRole, ScalarText, StructureNode};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Strips spurious `:quote` overlays and standalone `Quote` labels from front-matter Abstract / Résumé
 /// paragraphs on article pages 0..=2 (preserving real epigraph quotes).
@@ -177,7 +177,7 @@ pub(crate) fn demote_front_back_license_boilerplate(
         let pgs = node_pages(n, index, page_spans);
         let in_edge_band = pgs
             .iter()
-            .any(|&p| p <= min_pg + 1 || p + 1 >= max_pg);
+            .any(|&p| p <= min_pg + 3 || p + 1 >= max_pg);
         let s = node_text_str(&st, n);
         let tr = s.trim();
         if tr.chars().count() > 450 {
@@ -191,23 +191,110 @@ pub(crate) fn demote_front_back_license_boilerplate(
         if !in_edge_band && !is_global_watermark {
             continue;
         }
-        let has_copy_year = (tr.starts_with('\u{00A9}') || tr.starts_with('\u{F0D3}'))
+        let has_year_tok = low.split_whitespace().any(|w| {
+            let c = w.trim_matches(|ch: char| !ch.is_ascii_digit());
+            c.len() == 4 && (c.starts_with("19") || c.starts_with("20"))
+        });
+        let has_copy_year = (tr.starts_with('\u{00A9}')
+            || tr.starts_with('\u{F0D3}')
+            || (pgs.contains(&min_pg) && low.starts_with("copyright ")))
             && tr.chars().count() <= 260
-            && (low.contains("20") || low.contains("19"))
-            && low.split_whitespace().any(|w| {
-                let c = w.trim_matches(|ch: char| !ch.is_ascii_digit());
-                c.len() == 4 && (c.starts_with("19") || c.starts_with("20"))
-            });
+            && has_year_tok;
         let is_lic = is_global_watermark
             || has_copy_year
             || low.contains("this work is licensed under a creative commons")
             || low.contains("creative commons attribution")
             || low.contains("authors retain copyright of their work")
             || low.contains("first publication rights granted to")
+            || low.contains("all rights reserved")
+            || low.contains("requests for permission to reproduce")
+            || low.contains("back issues prior to volume")
+            || low.contains("des copies des num\u{00E9}ros ant\u{00E9}rieurs")
+            || low.contains("toll free:")
             || low.contains("to be cited as:")
             || low.contains("mode de référence:")
             || low.contains("mode de reference:");
         if is_lic {
+            n.role = Some(PrimaryRole::Furniture);
+        }
+    }
+}
+
+/// Demotes short author-bio / affiliation blocks on the first/last 2 pages to `Furniture`.
+pub(crate) fn demote_front_back_author_bios(
+    structure: &mut DocumentStructure,
+    index: &PdfTextIndex,
+    page_spans: &[(usize, usize, usize)],
+) {
+    const BIO_MARKERS: &[&str] = &[
+        "ll.b.",
+        "ll.m.",
+        "j.d.",
+        "b.c.l.",
+        "s.j.d.",
+        "ph.d.",
+        "professor of law",
+        "associate professor",
+        "assistant professor",
+        "faculty of law",
+        "facult\u{00E9} de droit",
+        "school of law",
+    ];
+    let min_pg = page_spans.iter().map(|&(p, ..)| p).min().unwrap_or(0);
+    let max_pg = page_spans.iter().map(|&(p, ..)| p).max().unwrap_or(0);
+    let st = ScalarText::new(&structure.text);
+    for n in &mut structure.nodes {
+        if !matches!(n.kind, NodeKind::Prose | NodeKind::Paragraph)
+            || matches!(
+                n.role,
+                Some(
+                    PrimaryRole::Furniture
+                        | PrimaryRole::PageLabel
+                        | PrimaryRole::LineLabel
+                        | PrimaryRole::Title
+                )
+            )
+            || n.grammar.as_deref() == Some("contents")
+            || n.id.ends_with(":quote")
+        {
+            continue;
+        }
+        let pgs = node_pages(n, index, page_spans);
+        if !pgs.iter().any(|&p| p <= min_pg + 1 || p + 1 >= max_pg) {
+            continue;
+        }
+        let s = node_text_str(&st, n);
+        let tr = s.trim();
+        let clen = tr.chars().count();
+        if !(8..=450).contains(&clen) {
+            continue;
+        }
+        let low = tr.to_ascii_lowercase();
+        if low.contains("grateful")
+            || low.contains("thank")
+            || low.contains("remercions")
+            || low.contains("this research was supported")
+        {
+            continue;
+        }
+        let has_email = tr.split_whitespace().any(|tok| {
+            !tok.contains("://")
+                && tok.split_once('@').is_some_and(|(u, d)| {
+                    !u.is_empty() && d.contains('.') && d.chars().any(|c| c.is_ascii_alphabetic())
+                })
+        });
+        let is_editorial = !has_email
+            && [
+                "let me briefly",
+                "as students of",
+                "please be advised of a printing error",
+                "students pursuing their",
+                "in this article",
+            ]
+            .iter()
+            .any(|kw| low.contains(kw));
+        let marker_hits = BIO_MARKERS.iter().filter(|m| low.contains(**m)).count();
+        if has_email || (!is_editorial && marker_hits >= 2) {
             n.role = Some(PrimaryRole::Furniture);
         }
     }
@@ -418,6 +505,19 @@ pub(crate) fn rescue_and_merge_titles(
         } else {
             min_search_p + 1
         };
+        let mut furn_page_counts: HashMap<String, HashSet<usize>> = HashMap::new();
+        for n in &structure.nodes {
+            if n.role == Some(PrimaryRole::Furniture) {
+                let norm = node_text_str(n)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if norm.chars().count() >= 4 {
+                    furn_page_counts.entry(norm).or_default().extend(node_pages(n));
+                }
+            }
+        }
         let mut fallback_idx: Option<usize> = None;
         for allow_furn in [false, true] {
             if fallback_idx.is_some() {
@@ -468,15 +568,25 @@ pub(crate) fn rescue_and_merge_titles(
                     }
                     continue;
                 }
+                let furn_norm = s
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                let repeats_as_furn = furn_page_counts
+                    .get(&furn_norm)
+                    .is_some_and(|ps| ps.len() >= 2);
                 let furn_clean_ok = !allow_furn
                     || (!s.contains(" | ")
                         && !s.starts_with(|c: char| c.is_ascii_digit())
                         && !s.ends_with(|c: char| c.is_ascii_digit()));
                 let allow_caps_furn_title = allow_furn
                     && pg0 == first_content_pg
+                    && pgs.len() == 1
                     && title_idxs.is_empty()
-                    && is_all_caps(s)
-                    && s.split_whitespace().count() >= 2;
+                    && ((is_all_caps(s) && s.split_whitespace().count() >= 2)
+                        || (!repeats_as_furn
+                            && (is_title_case(s) || is_french_sentence_title(s))));
                 let low_s = s.to_ascii_lowercase();
                 let is_single_caps_fm = title_idxs.is_empty()
                     && pg0 <= first_content_pg + 1
@@ -578,10 +688,11 @@ pub(crate) fn rescue_and_merge_titles(
             let s_owned = node_text_str(n);
             let s = s_owned.trim();
             let clen = s.chars().count();
+            let is_case_line = s.contains(" V. ") || s.contains(" v. ") || s.ends_with("LTD.");
             if !(4..=200).contains(&clen)
                 || s.lines().count() > 4
-                || s.ends_with(['.', '!'])
-                || looks_like_doc_author_byline(s)
+                || (s.ends_with(['.', '!']) && !is_case_line)
+                || (looks_like_doc_author_byline(s) && !is_case_line)
                 || is_non_title_boilerplate(s)
             {
                 continue;
@@ -677,6 +788,85 @@ pub(crate) fn rescue_and_merge_titles(
         });
     }
     detach_trailing_drop_cap_from_titles(structure, index, page_spans);
+    merge_standalone_drop_caps(structure, index, page_spans);
+}
+
+/// Merges standalone single-uppercase-letter drop-cap `Prose` nodes into the immediately following
+/// lowercase-initial body `Prose` node on the same page.
+fn merge_standalone_drop_caps(
+    structure: &mut DocumentStructure,
+    index: &PdfTextIndex,
+    page_spans: &[(usize, usize, usize)],
+) {
+    let st = ScalarText::new(&structure.text);
+    let vis: Vec<usize> = structure
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            !matches!(
+                n.kind,
+                NodeKind::Page | NodeKind::Footnote | NodeKind::Endnote | NodeKind::Row | NodeKind::Cell | NodeKind::Section
+            ) && !matches!(
+                n.role,
+                Some(PrimaryRole::Furniture | PrimaryRole::PageLabel | PrimaryRole::LineLabel)
+            ) && !n.id.ends_with(":quote")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut drop_ids: HashSet<String> = HashSet::new();
+    for pair in vis.windows(2) {
+        let (ci, pi) = (pair[0], pair[1]);
+        let (c, p) = (&structure.nodes[ci], &structure.nodes[pi]);
+        if !matches!(c.kind, NodeKind::Prose | NodeKind::Paragraph)
+            || matches!(c.role, Some(PrimaryRole::Title))
+            || c.grammar.as_deref() == Some("contents")
+            || !matches!(p.kind, NodeKind::Prose | NodeKind::Paragraph)
+            || matches!(p.role, Some(PrimaryRole::Title))
+            || c.line_ids.len() != 1
+        {
+            continue;
+        }
+        let c_pgs = node_pages(c, index, page_spans);
+        let p_pgs = node_pages(p, index, page_spans);
+        if c_pgs.is_empty() || c_pgs.first() != p_pgs.first() {
+            continue;
+        }
+        let c_txt = node_text_str(&st, c);
+        let ct = c_txt.trim();
+        if ct.chars().count() != 1 || !ct.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+            continue;
+        }
+        let p_txt = node_text_str(&st, p);
+        if !p_txt.trim_start().chars().next().is_some_and(char::is_lowercase) {
+            continue;
+        }
+        let Some(cap_lid) = c.line_ids.first().cloned() else { continue };
+        let Some(cap_frag) = index.line(&cap_lid) else { continue };
+        let cap_range = cap_frag.range;
+        let cap_id = c.id.clone();
+        let p_mut = &mut structure.nodes[pi];
+        let p_first_start = if p_mut.ranges.is_empty() {
+            p_mut.range.start
+        } else {
+            p_mut.ranges[0].start
+        };
+        p_mut.line_ids.insert(0, cap_lid);
+        if p_mut.ranges.is_empty() && p_mut.range.end > p_mut.range.start {
+            p_mut.ranges.push(p_mut.range.clone());
+        }
+        p_mut.ranges.insert(0, cap_range);
+        p_mut.range.start = p_mut.range.start.min(cap_range.start);
+        structure.joins.push(legal_structure_model::SourceJoin {
+            from: cap_range.start,
+            to: p_first_start,
+            separator: String::new(),
+        });
+        drop_ids.insert(cap_id);
+    }
+    if !drop_ids.is_empty() {
+        structure.nodes.retain(|n| !drop_ids.contains(&n.id));
+    }
 }
 
 /// Detaches a single uppercase drop-cap letter accidentally merged onto the end of a `PrimaryRole::Title`

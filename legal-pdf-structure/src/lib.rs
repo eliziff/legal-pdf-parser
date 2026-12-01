@@ -62,7 +62,7 @@ use std::path::Path;
 /// Bumping this re-interprets cached `.pack.gz` extractions into updated structure JSON without re-extracting PDFs;
 /// base PDF extraction is separately versioned by `EXTRACTION_CACHE_SCHEMA`. Never a fingerprint of the source:
 /// a change that reads the same (a speed fix, a timer, a rename) keeps every kept parse.
-pub const STRUCTURE_VERSION: &str = "27";
+pub const STRUCTURE_VERSION: &str = "30";
 
 /// The vocabulary DOC's dump is written in (its regions, its readers' roles, its rows), which the grader's fit targets
 /// are made in.

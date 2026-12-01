@@ -82,6 +82,7 @@ pub(crate) fn tag_toc_blocks(
     };
     let max_doc_page = page_spans.iter().map(|&(p, ..)| p).max().unwrap_or(0);
     let mut early_toc_hits: Vec<usize> = Vec::new();
+    let mut later_dot_hits: Vec<(usize, usize)> = Vec::new();
     let mut early_toc_line_count = 0usize;
     let mut back_toc_hits: Vec<usize> = Vec::new();
     let mut back_toc_line_count = 0usize;
@@ -102,9 +103,14 @@ pub(crate) fn tag_toc_blocks(
         if pgs.first().is_some_and(|&p| p <= 3) {
             early_toc_line_count += hits;
             early_toc_hits.push(ni);
-        } else if max_doc_page >= 4 && pgs.first().is_some_and(|&p| p + 2 >= max_doc_page) {
-            back_toc_line_count += hits;
-            back_toc_hits.push(ni);
+        } else {
+            if let Some(&p0) = pgs.first() {
+                later_dot_hits.push((ni, p0));
+            }
+            if max_doc_page >= 4 && pgs.first().is_some_and(|&p| p + 2 >= max_doc_page) {
+                back_toc_line_count += hits;
+                back_toc_hits.push(ni);
+            }
         }
     }
     if back_toc_line_count >= 3 {
@@ -113,9 +119,21 @@ pub(crate) fn tag_toc_blocks(
         }
     }
     if early_toc_line_count >= 3 {
-        let hit_set: HashSet<usize> = early_toc_hits.iter().copied().collect();
+        let mut prev_toc_pg = early_toc_hits
+            .iter()
+            .filter_map(|&ni| node_pages(&structure.nodes[ni]).into_iter().max())
+            .max()
+            .unwrap_or(3);
+        let mut hit_set: HashSet<usize> = early_toc_hits.iter().copied().collect();
         for ni in early_toc_hits {
             structure.nodes[ni].grammar = Some("contents".to_owned());
+        }
+        for (ni, p0) in later_dot_hits {
+            if p0 <= prev_toc_pg + 2 {
+                structure.nodes[ni].grammar = Some("contents".to_owned());
+                hit_set.insert(ni);
+                prev_toc_pg = prev_toc_pg.max(p0);
+            }
         }
         let vis_toc: Vec<usize> = structure
             .nodes
@@ -413,6 +431,65 @@ pub(crate) fn tag_toc_blocks(
             }
         }
     }
+    let contents_pages: HashSet<usize> = structure
+        .nodes
+        .iter()
+        .filter(|n| n.grammar.as_deref() == Some("contents"))
+        .flat_map(|n| node_pages(n))
+        .collect();
+    if !contents_pages.is_empty() {
+        let mut furn_page_counts: HashMap<String, HashSet<usize>> = HashMap::new();
+        for n in &structure.nodes {
+            if n.role == Some(PrimaryRole::Furniture) {
+                let norm = node_text_str(n)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if norm.chars().count() >= 4 {
+                    furn_page_counts.entry(norm).or_default().extend(node_pages(n));
+                }
+            }
+        }
+        for n in &mut structure.nodes {
+            if n.role != Some(PrimaryRole::Furniture) || n.grammar.as_deref() == Some("contents") {
+                continue;
+            }
+            let pgs = node_pages(n);
+            let Some(&pg0) = pgs.first() else { continue };
+            if pgs.len() != 1 || !contents_pages.contains(&pg0) {
+                continue;
+            }
+            let txt = node_text_str(n);
+            let tr = txt.trim();
+            let norm = tr
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let repeats_elsewhere = furn_page_counts
+                .get(&norm)
+                .is_some_and(|ps| ps.len() >= 2);
+            if repeats_elsewhere {
+                continue;
+            }
+            let looks_roman_entry = tr
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.strip_suffix('.'))
+                .is_some_and(|core| legal_structure_model::headings::is_ascii_roman(core, true));
+            if matches!(norm.as_str(), "introduction" | "conclusion") || looks_roman_entry {
+                n.role = None;
+                if n.kind == NodeKind::Heading {
+                    n.kind = NodeKind::Prose;
+                    n.level = None;
+                    n.heading_range = None;
+                }
+                n.grammar = Some("contents".to_owned());
+            }
+        }
+    }
+
     let vis_sandwich: Vec<usize> = structure
         .nodes
         .iter()
@@ -431,25 +508,86 @@ pub(crate) fn tag_toc_blocks(
     let mut sandwich_tag: Vec<usize> = Vec::new();
     for (vi, &ni) in vis_sandwich.iter().enumerate() {
         let curr = &structure.nodes[ni];
+        let Some(&pg0) = node_pages(curr).first() else {
+            continue;
+        };
+        let on_contents_pg = contents_pages.contains(&pg0);
         if curr.grammar.as_deref() == Some("contents")
+            || curr.grammar.as_deref() == Some("epigraph")
             || !matches!(curr.kind, NodeKind::Prose | NodeKind::Paragraph)
             || curr.role == Some(PrimaryRole::Title)
-            || !node_pages(curr).first().is_some_and(|&p| p <= 3)
+            || !(pg0 <= 3 || on_contents_pg)
             || node_text_str(curr).trim().chars().count() > 120
         {
             continue;
         }
-        let prev_is_c = (1..=2)
+        let max_dist = 2usize;
+        let prev_is_c = (1..=max_dist)
             .filter_map(|back| vi.checked_sub(back))
-            .any(|pi| structure.nodes[vis_sandwich[pi]].grammar.as_deref() == Some("contents"));
-        let next_is_c = (1..=2)
+            .any(|pi| {
+                let pn = &structure.nodes[vis_sandwich[pi]];
+                pn.grammar.as_deref() == Some("contents")
+                    && (!on_contents_pg || node_pages(pn).contains(&pg0))
+            });
+        let next_is_c = (1..=max_dist)
             .filter_map(|fwd| vis_sandwich.get(vi + fwd))
-            .any(|&nxi| structure.nodes[nxi].grammar.as_deref() == Some("contents"));
+            .any(|&nxi| {
+                let nn = &structure.nodes[nxi];
+                nn.grammar.as_deref() == Some("contents")
+                    && (!on_contents_pg || node_pages(nn).contains(&pg0))
+            });
         if prev_is_c && next_is_c {
             sandwich_tag.push(ni);
         }
     }
     for ni in sandwich_tag {
-        structure.nodes[ni].grammar = Some("contents".to_owned());
+        let n = &mut structure.nodes[ni];
+        n.role = None;
+        n.grammar = Some("contents".to_owned());
+    }
+
+    // Demote any `contents` node whose text matches repeating `Furniture` across >= 2 other pages.
+    let mut all_furn_pages: HashMap<String, HashSet<usize>> = HashMap::new();
+    for n in &structure.nodes {
+        if n.role == Some(PrimaryRole::Furniture) {
+            let norm = node_text_str(n)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if norm.chars().count() >= 4 {
+                all_furn_pages.entry(norm).or_default().extend(node_pages(n));
+            }
+        }
+    }
+    if !all_furn_pages.is_empty() {
+        for n in &mut structure.nodes {
+            if n.grammar.as_deref() != Some("contents") {
+                continue;
+            }
+            let txt_owned = node_text_str(n);
+            let tr = txt_owned.trim();
+            let norm = tr
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if legal_structure_model::headings::classify_heading_series(tr).is_some()
+                || matches!(
+                    norm.as_str(),
+                    "introduction" | "conclusion" | "concluding remarks"
+                )
+            {
+                continue;
+            }
+            let pgs = node_pages(n);
+            let is_repeat_furn = all_furn_pages
+                .get(&norm)
+                .is_some_and(|fp| fp.iter().filter(|p| !pgs.contains(p)).count() >= 2);
+            if is_repeat_furn {
+                n.grammar = None;
+                n.role = Some(PrimaryRole::Furniture);
+            }
+        }
     }
 }

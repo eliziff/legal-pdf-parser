@@ -42,16 +42,21 @@ pub(crate) fn detect_swallowed_next_note(
         (trimmed_after.len() < after.len()).then_some(trimmed_after)
     };
     if let Some(r) = sep_rest {
+        let after_marker = after.strip_prefix('.').or_else(|| after.strip_prefix(')')).unwrap_or(after);
+        let wide_sep = after_marker.starts_with('\t') || after_marker.starts_with("  ");
         let starts_year_cite = r.len() >= 5
             && (r.starts_with("19") || r.starts_with("20"))
             && r[..4].bytes().all(|b| b.is_ascii_digit())
             && r[4..].starts_with(' ');
-        if prev_ended_cleanly
-            && (r.chars()
+        let starts_tab_corp = after_marker.starts_with('\t')
+            && r.split_whitespace()
                 .next()
-                .is_some_and(|c| c.is_uppercase() || matches!(c, '[' | '"' | '\u{201C}' | '(' | '\u{00AB}'))
-                || starts_year_cite)
-        {
+                .is_some_and(|tok| tok.len() >= 3 && (tok.contains('-') || tok.chars().any(char::is_alphabetic)));
+        let valid_body_start = r.chars().next().is_some_and(|c| {
+            c.is_uppercase() || matches!(c, '[' | '"' | '\u{201C}' | '(' | '\u{00AB}')
+        }) || starts_year_cite
+            || starts_tab_corp;
+        if (prev_ended_cleanly || (d_val == eff_num + 1 && wide_sep)) && valid_body_start {
             return Some((d_val, utf16_start, utf16_end));
         }
         return None;

@@ -40,9 +40,9 @@ pub(crate) use crate::notes_post::{
     recover_symbolic_or_bracket_label,
 };
 pub(crate) use crate::text_hygiene::{
-    citation_spacing_edits, is_url_open_str, kerning_split_roman_heading_edits,
-    letter_spaced_small_caps_edits, pua_symbol_edits, spacing_diacritic_edits,
-    unspaced_outline_heading_edits, url_internal_space_edits,
+    broken_hyphenation_edits, citation_spacing_edits, is_url_open_str,
+    kerning_split_roman_heading_edits, letter_spaced_small_caps_edits, pua_symbol_edits,
+    spacing_diacritic_edits, unspaced_outline_heading_edits, url_internal_space_edits,
 };
 
 
@@ -126,7 +126,14 @@ fn join_line_seam(
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_lowercase());
-                if before_word_hyphen && curr_starts_lower && !is_dash_pause_word {
+                if (before_word_hyphen && curr_starts_lower && !is_dash_pause_word)
+                    || (curr_text.trim_start().starts_with(',')
+                        && !curr_text.trim_start().starts_with(",,")
+                        && before
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '\u{201D}' | '"')))
+                {
                     ""
                 } else {
                     " "
@@ -1042,7 +1049,12 @@ fn emit_unit_nodes(
                             .is_some_and(|s| s.chars().next().is_some_and(char::is_lowercase));
                     let is_bare_marker_heading = !heading_txt
                         .split(|c: char| !c.is_alphabetic())
-                        .any(|w| w.chars().count() >= 2);
+                        .any(|w| w.chars().count() >= 2)
+                        && !(heading_txt.chars().count() >= 2
+                            && heading_txt.chars().any(|c| matches!(c, '.' | ')' | ':'))
+                            && heading_txt
+                                .split(|c: char| !c.is_alphabetic())
+                                .any(|w| legal_structure_model::headings::is_ascii_roman(w, true)));
                     let is_lowercase_non_heading = heading_txt
                         .trim_start()
                         .chars()
@@ -1837,6 +1849,7 @@ fn apply_text_cleanup_and_small_caps_edits(
         let pua = pua_symbol_edits(txt);
         let rm = kerning_split_roman_heading_edits(txt);
         let cs = citation_spacing_edits(txt);
+        let bh = broken_hyphenation_edits(txt);
         let uo = if heading_line_ids.contains(ids[k].as_str()) {
             unspaced_outline_heading_edits(txt)
         } else {
@@ -1846,13 +1859,27 @@ fn apply_text_cleanup_and_small_caps_edits(
             .into_iter()
             .filter(|(s, e, _)| !rm.iter().any(|(rs, re, _)| *s < *re && *rs < *e))
             .collect();
-        if !pua.is_empty() || !rm.is_empty() || !cs.is_empty() || !uo.is_empty() || !sc.is_empty() {
+        if !pua.is_empty()
+            || !rm.is_empty()
+            || !cs.is_empty()
+            || !bh.is_empty()
+            || !uo.is_empty()
+            || !sc.is_empty()
+        {
             let line_edits = edits.entry(ids[k].clone()).or_default();
-            line_edits.extend(pua);
-            line_edits.extend(rm);
-            line_edits.extend(cs);
-            line_edits.extend(uo);
-            line_edits.extend(sc);
+            let push_non_overlapping = |dst: &mut Vec<(usize, usize, String)>, items: Vec<(usize, usize, String)>| {
+                for ed in items {
+                    if !dst.iter().any(|other| other.0 < ed.1 && ed.0 < other.1 || *other == ed) {
+                        dst.push(ed);
+                    }
+                }
+            };
+            push_non_overlapping(line_edits, pua);
+            push_non_overlapping(line_edits, rm);
+            push_non_overlapping(line_edits, cs);
+            push_non_overlapping(line_edits, bh);
+            push_non_overlapping(line_edits, uo);
+            push_non_overlapping(line_edits, sc);
         }
     }
     if crate::post_passes::PostPassProfile::for_doc_type(structure.doc_type.as_deref())

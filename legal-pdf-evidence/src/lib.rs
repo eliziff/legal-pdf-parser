@@ -579,7 +579,9 @@ pub fn note_label(page: &Page, slot: usize) -> Option<NoteLabel> {
         ),
         (
             SUPPRESS_WRAPPED,
-            !raised && reference_wrapped_onto(&page.lines, slot),
+            !raised
+                && (reference_wrapped_onto(&page.lines, slot)
+                    || reporter_wrapped_after_year(&page.lines, slot)),
         ),
     ]);
     let val = normalize_label(&prefix.label).parse().unwrap_or(0);
@@ -597,6 +599,50 @@ pub fn note_label(page: &Page, slot: usize) -> Option<NoteLabel> {
         raised,
         suppress,
     })
+}
+
+/// Whether `slot` opens with `<1-3 digits> <ALL-CAPS REPORTER> <digits>` right after a line ending
+/// in `[YYYY]` or `(YYYY)` (e.g., `3 SCR 761` wrapped after `[2004]`), which is a citation volume rather than a note.
+fn reporter_wrapped_after_year(lines: &[Line], slot: usize) -> bool {
+    let cur_tr = lines[slot].text.trim_start();
+    let mut parts = cur_tr.split_whitespace();
+    let Some(vol) = parts.next() else { return false };
+    let Some(rep) = parts.next() else { return false };
+    let Some(pg) = parts.next() else { return false };
+    if !(1..=3).contains(&vol.len())
+        || !vol.bytes().all(|b| b.is_ascii_digit())
+        || rep.len() < 2
+        || rep.len() > 8
+        || !rep.bytes().any(|b| b.is_ascii_uppercase())
+        || !rep
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'.' | b'\''))
+        || !pg.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let line = &lines[slot];
+    let height = line.bbox[3] - line.bbox[1];
+    lines
+        .iter()
+        .filter(|above| {
+            (above.size - line.size).abs() <= 0.5
+                && above.bbox[3] <= line.bbox[1] + height * 0.5
+                && line.bbox[1] - above.bbox[3] < height * 0.6
+                && above.bbox[0] < line.bbox[2]
+                && line.bbox[0] < above.bbox[2]
+        })
+        .max_by(|left, right| left.bbox[3].total_cmp(&right.bbox[3]))
+        .is_some_and(|above| {
+            let at = above.text.trim_end();
+            at.len() >= 6
+                && ((at.ends_with(']') && at[..at.len() - 1].ends_with(|c: char| c.is_ascii_digit()))
+                    || (at.ends_with(')') && at[..at.len() - 1].ends_with(|c: char| c.is_ascii_digit())))
+                && {
+                    let y = &at[at.len() - 5..at.len() - 1];
+                    y.bytes().all(|b| b.is_ascii_digit()) && (y.starts_with("19") || y.starts_with("20"))
+                }
+        })
 }
 
 /// An instrument's operative words, and the words it names itself and its own parts by ("this Act", "la présente loi").

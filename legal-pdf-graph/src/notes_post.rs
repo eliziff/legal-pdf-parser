@@ -140,7 +140,14 @@ fn collect_held_note_groups(
             && (after_ws_low.starts_with(',')
                 || ["at ", "et ", "au ", "aux ", "p.", "pp.", "para"]
                     .iter()
-                    .any(|kw| after_ws_low.starts_with(kw)));
+                    .any(|kw| after_ws_low.starts_with(kw))
+                || (cur_num_opt.is_some_and(|n| seen_note_nums.contains(&n))
+                    && [
+                        "scr ", "s.c.r.", "dlr ", "d.l.r.", "or ", "o.r.", "wwr ", "w.w.r.",
+                        "fcr ", "f.c.r.", "clr ", "all e.r.", "us ", "u.s.", "f.2d", "f.3d",
+                    ]
+                    .iter()
+                    .any(|rep| after_ws_low.starts_with(rep))));
         let is_dup_list_or_paren = !ctx.oracle
             && !NoteLineCtx::has_answers(chosen)
             && cur_num_opt.is_some_and(|n| seen_note_nums.contains(&n))
@@ -532,20 +539,71 @@ fn rescue_band_note_openers(
         }
     }
 
+    let doc_med_note_size = {
+        let mut all_note_sz: Vec<f64> = assigned_note_lines
+            .iter()
+            .map(|&lk| ctx.line(lk).size)
+            .filter(|&s| s > 0.0)
+            .collect();
+        if all_note_sz.is_empty() {
+            0.0
+        } else {
+            all_note_sz.sort_by(f64::total_cmp);
+            all_note_sz[all_note_sz.len() / 2]
+        }
+    };
+    let mut prev_max_before_page: HashMap<usize, u32> = HashMap::new();
+    let mut running_seq_max = 0u32;
+    for p in 0..ctx.pages.len() {
+        prev_max_before_page.insert(p, running_seq_max);
+        if let Some((_, _, nums)) = note_band_by_page.get(&p) {
+            for &n in nums {
+                if n < 500 && (running_seq_max == 0 || n <= running_seq_max + 30) {
+                    running_seq_max = running_seq_max.max(n);
+                }
+            }
+        }
+    }
+    let mut last_unclosed_prev_note: HashMap<usize, usize> = HashMap::new();
+    for (&first, lines) in held.iter() {
+        if let Some(&last_k) = lines.iter().max() {
+            let last_ln = ctx.line(last_k);
+            let tr = last_ln.text.trim();
+            if !tr.is_empty() && !tr.ends_with(['.', '!', '?']) {
+                last_unclosed_prev_note
+                    .entry(last_ln.page_index)
+                    .and_modify(|cur| *cur = (*cur).max(first))
+                    .or_insert(first);
+            }
+        }
+    }
+
     let mut promote_k: Option<usize> = None;
     let mut promoted_blocks: Vec<(usize, u32, Vec<usize>)> = Vec::new();
+    let mut fallback_conts: Vec<(usize, usize)> = Vec::new();
     for k in 0..ctx.moves.len() {
         let m = &ctx.moves[k];
         let ln = ctx.line(k);
         let p = ln.page_index;
-        let Some(&(min_y0, max_sz, ref page_nums)) = note_band_by_page.get(&p) else {
-            promote_k = None;
-            continue;
+        let page_h = ctx.pages.get(p).map_or(792.0, |pg| pg.height.max(200.0));
+        let (has_band, min_y0, max_sz, page_nums_slice): (bool, f64, f64, &[u32]) =
+            if let Some(&(y0, msz, ref pnums)) = note_band_by_page.get(&p) {
+                (true, y0, msz, pnums.as_slice())
+            } else if doc_med_note_size > 0.0 {
+                (false, page_h * 0.50, doc_med_note_size, &[])
+            } else {
+                promote_k = None;
+                continue;
+            };
+        let page_body_med = med_size_by_page.get(&p).copied().unwrap_or(11.0);
+        let size_ok = if has_band {
+            max_sz <= 0.0 || ln.size <= max_sz * 1.08
+        } else {
+            ln.size > 0.0 && ln.size <= max_sz * 1.08 && ln.size <= page_body_med * 0.94
         };
-        let size_ok = max_sz <= 0.0 || ln.size <= max_sz * 1.08;
         let in_band = size_ok && ln.bbox[1] >= min_y0 - 2.0;
         let near_above_band =
-            size_ok && ln.bbox[1] >= (min_y0 - 260.0).max(ctx.pages[p].height * 0.35);
+            has_band && size_ok && ln.bbox[1] >= (min_y0 - 260.0).max(page_h * 0.35);
         if (!in_band && !near_above_band) || matches!(m.region, PAGE_LABEL | LINE_LABEL | 0) {
             promote_k = None;
             continue;
@@ -562,21 +620,29 @@ fn rescue_band_note_openers(
                 .map(|(n, _)| n)
                 .filter(|&n| (1..=999).contains(&n) && !all_existing_note_nums.contains(&n))
                 .filter(|&v| {
-                    let seq_up_ok = in_band
-                        && (page_nums.iter().any(|&en| en < v && v <= en + 5)
-                            || promoted_blocks.last().is_some_and(|&(pk, pv, _)| {
-                                ctx.line(pk).page_index == p && pv < v && v <= pv + 5
-                            }));
-                    let seq_down_ok = near_above_band
-                        && (page_nums.iter().any(|&en| v < en && en <= v + 10)
-                            || promoted_blocks.last().is_some_and(|&(pk, pv, _)| {
-                                ctx.line(pk).page_index == p && pv < v && v <= pv + 5
-                            }));
                     let call_ok = in_band
                         && (marks_on_page.get(&p).is_some_and(|ms| ms.contains(&v))
                             || p.checked_sub(1)
                                 .and_then(|pp| marks_on_page.get(&pp))
                                 .is_some_and(|ms| ms.contains(&v)));
+                    if !has_band {
+                        let prev_max = prev_max_before_page.get(&p).copied().unwrap_or(0);
+                        let seq_prev_ok = (prev_max > 0 && v > prev_max && v <= prev_max + 2)
+                            || promoted_blocks.last().is_some_and(|&(pk, pv, _)| {
+                                ctx.line(pk).page_index == p && pv < v && v <= pv + 5
+                            });
+                        return in_band && seq_prev_ok && call_ok;
+                    }
+                    let seq_up_ok = in_band
+                        && (page_nums_slice.iter().any(|&en| en < v && v <= en + 5)
+                            || promoted_blocks.last().is_some_and(|&(pk, pv, _)| {
+                                ctx.line(pk).page_index == p && pv < v && v <= pv + 5
+                            }));
+                    let seq_down_ok = near_above_band
+                        && (page_nums_slice.iter().any(|&en| v < en && en <= v + 10)
+                            || promoted_blocks.last().is_some_and(|&(pk, pv, _)| {
+                                ctx.line(pk).page_index == p && pv < v && v <= pv + 5
+                            }));
                     seq_up_ok || seq_down_ok || call_ok
                 })
         } else {
@@ -595,11 +661,118 @@ fn rescue_band_note_openers(
             } else {
                 promote_k = None;
             }
+        } else if !matches!(m.region, NOTE | NOTE_QUOTE)
+            && ((!has_band && in_band)
+                || (has_band
+                    && near_above_band
+                    && ln.bbox[1] < min_y0
+                    && ln.bbox[1] >= page_h * 0.45
+                    && ln.size <= page_body_med * 0.94
+                    && recover_symbolic_or_bracket_label(txt).is_none()
+                    && (txt.trim_start().chars().next().is_some_and(char::is_lowercase)
+                        || fallback_conts
+                            .last()
+                            .is_some_and(|&(_, lk)| ctx.line(lk).page_index == p))))
+        {
+            if let Some(prev_first) = p.checked_sub(1).and_then(|pp| last_unclosed_prev_note.get(&pp).copied()) {
+                fallback_conts.push((prev_first, k));
+                assigned_note_lines.insert(k);
+            }
+        }
+    }
+    for (prev_first, k) in fallback_conts {
+        if let Some(v) = held.get_mut(&prev_first) {
+            v.push(k);
         }
     }
     for (k, v, lines) in promoted_blocks {
         rescued_num_labels.insert(k, v);
         held.insert(k, lines);
+    }
+    // Split off held[prev_first] tails when a stranded bare-digit sequential opener sits immediately before k + 1.
+    let mut split_additions: Vec<(usize, u32, usize, usize)> = Vec::new();
+    let line_owner: HashMap<usize, (usize, usize)> = held
+        .iter()
+        .flat_map(|(&first, lines)| {
+            lines
+                .iter()
+                .enumerate()
+                .map(move |(pos, &lk)| (lk, (first, pos)))
+        })
+        .collect();
+    for k in 0..ctx.moves.len().saturating_sub(1) {
+        if assigned_note_lines.contains(&k) || matches!(ctx.moves[k].region, PAGE_LABEL | LINE_LABEL | 0) {
+            continue;
+        }
+        let ln = ctx.line(k);
+        let p = ln.page_index;
+        let page_h = ctx.pages.get(p).map_or(792.0, |pg| pg.height.max(200.0));
+        if ln.bbox[1] < page_h * 0.45 {
+            continue;
+        }
+        let core = ln.text.trim().trim_end_matches(['.', ')']).trim();
+        let Ok(v) = core.parse::<u32>() else { continue };
+        if !(1..=999).contains(&v) || all_existing_note_nums.contains(&v) || rescued_num_labels.values().any(|&rv| rv == v) {
+            continue;
+        }
+        let printed_num = ctx.pages[p]
+            .printed_label
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if printed_num == Some(v) {
+            continue;
+        }
+        let next_ln = ctx.line(k + 1);
+        if next_ln.page_index != p {
+            continue;
+        }
+        if let Some(&(owner_first, pos)) = line_owner.get(&(k + 1)) {
+            if pos == 0 {
+                continue;
+            }
+            let owner_num = ctx.moves[owner_first]
+                .note
+                .filter(|&n| n > 0)
+                .or_else(|| rescued_num_labels.get(&owner_first).copied())
+                .or_else(|| {
+                    crate::text::leading_figures(ctx.line(owner_first).text.as_str())
+                        .map(|(n, _)| n)
+                        .filter(|&n| (1..=999).contains(&n))
+                });
+            if owner_num.is_some_and(|on| v > on && v <= on + 2) {
+                split_additions.push((k, v, owner_first, pos));
+            }
+        }
+    }
+    let mut truncated_owners: HashMap<usize, usize> = HashMap::new();
+    for &(_, _, owner_first, pos) in &split_additions {
+        truncated_owners
+            .entry(owner_first)
+            .and_modify(|p0| *p0 = (*p0).min(pos))
+            .or_insert(pos);
+    }
+    for (idx, &(k, v, owner_first, pos)) in split_additions.iter().enumerate() {
+        let end_pos = split_additions
+            .iter()
+            .enumerate()
+            .filter(|&(oi, &(_, _, of, op))| oi != idx && of == owner_first && op > pos)
+            .map(|(_, &(_, _, _, op))| op)
+            .min();
+        let mut new_lines = vec![k];
+        if let Some(ol) = held.get(&owner_first) {
+            let stop = end_pos.unwrap_or(ol.len()).min(ol.len());
+            if pos < stop {
+                new_lines.extend_from_slice(&ol[pos..stop]);
+            }
+        }
+        assigned_note_lines.insert(k);
+        rescued_num_labels.insert(k, v);
+        held.insert(k, new_lines);
+    }
+    for (owner_first, min_pos) in truncated_owners {
+        if let Some(ol) = held.get_mut(&owner_first) {
+            ol.truncate(min_pos);
+        }
     }
     rescued_num_labels
 }
@@ -747,7 +920,7 @@ fn split_held_groups_into_segments(
             }
             if !trimmed.is_empty() {
                 prev_ended =
-                    trimmed.ends_with(['.', '!', '?', '"', '\u{201D}', '\u{00BB}', ']', ')']);
+                    trimmed.ends_with(['.', '!', '?', '"', '\u{201D}', '\u{00BB}', ']', ')', '>']);
             }
         }
         segments.push((curr_first, curr_override, curr_lines));
@@ -1366,9 +1539,19 @@ fn merge_and_prune_notes(
         if cur.ranges.is_empty() || cur.label.is_none() {
             continue;
         }
+        let shares_prev_last_line = cleaned_notes
+            .last()
+            .and_then(|p| p.line_ids.last())
+            .is_some_and(|plid| cur.line_ids.first() == Some(plid));
+        let skip_shared_marker_line = cur.line_ids.len() >= 2
+            && (shares_prev_last_line
+                || cur
+                    .marker_range
+                    .is_some_and(|mr| cur.ranges.first() == Some(&mr)));
         let first_text = cur
             .line_ids
             .iter()
+            .skip(usize::from(skip_shared_marker_line))
             .filter_map(|id| text_by_lid.get(id.as_str()).copied())
             .map(str::trim)
             .find(|s| !s.is_empty());
@@ -1376,14 +1559,22 @@ fn merge_and_prune_notes(
             if cur.label.as_deref() == Some("\u{00A7}") || ft.starts_with('\u{00A7}') {
                 continue;
             }
-            if ft.starts_with('(') {
-                if let Some((inner, after)) = ft[1..].split_once(')') {
+            if ft.starts_with('(') || ft.starts_with('[') {
+                let close = if ft.starts_with('(') { ')' } else { ']' };
+                if let Some((inner, after)) = ft[1..].split_once(close) {
                     if !inner.is_empty()
                         && inner.len() <= 3
                         && inner.bytes().all(|b| b.is_ascii_digit())
-                        && after.trim_start().chars().next().is_some_and(|c| c.is_lowercase())
                     {
-                        continue;
+                        let n = inner.parse::<u32>().unwrap_or(0);
+                        let is_dup_or_oos = seen_nums.contains(&n)
+                            || (max_seq_num == 0 && n >= 2)
+                            || (max_seq_num > 0 && (n + 2 <= max_seq_num || n > max_seq_num + 5));
+                        if after.trim_start().chars().next().is_some_and(|c| c.is_lowercase())
+                            || is_dup_or_oos
+                        {
+                            continue;
+                        }
                     }
                 }
             }
@@ -1397,7 +1588,10 @@ fn merge_and_prune_notes(
                 {
                     continue;
                 }
-                let lower_list_item = body_after.chars().next().is_some_and(char::is_lowercase);
+                let is_seq_marked =
+                    n == max_seq_num + 1 && (cur.line_ids.len() >= 2 || cur.marker_range.is_some());
+                let lower_list_item =
+                    !is_seq_marked && body_after.chars().next().is_some_and(char::is_lowercase);
                 let dup_statute = seen_nums.contains(&n)
                     && [
                         "parties ",
@@ -1428,9 +1622,18 @@ fn merge_and_prune_notes(
                 if !(p_cur == p_prev || p_cur == p_prev + 1) {
                     return false;
                 }
+                let prev_started_paren = prev
+                    .line_ids
+                    .first()
+                    .and_then(|id| text_by_lid.get(id.as_str()).copied())
+                    .is_some_and(|t| t.trim_start().starts_with('('));
+                let paren_sub_in_plain_note = first_text.is_some_and(|ft| ft.starts_with('('))
+                    && !prev_started_paren
+                    && n <= p_num + 1;
                 let out_of_seq = n > p_num + 5
                     || n >= 500
-                    || (n <= p_num && (seen_nums.contains(&n) || n == p_num));
+                    || (n <= p_num && (seen_nums.contains(&n) || n == p_num))
+                    || paren_sub_in_plain_note;
                 if !out_of_seq {
                     return false;
                 }
@@ -1512,15 +1715,23 @@ pub fn moved_notes(
     reclaim_stub_body_lines(&ctx, &mut held, &rescued_num_labels);
     let segments =
         split_held_groups_into_segments(&ctx, held, &rescued_sym_labels, &rescued_num_labels);
-    let (mut notes, noted_lines) =
+    let (notes, noted_lines) =
         build_footnote_nodes(&ctx, evidence, index, segments, &rescued_sym_labels, &rescued_num_labels);
     if ctx.oracle {
         return notes;
     }
-    let mut call_idx = build_call_search_index(&ctx, evidence, index, &notes, &noted_lines);
-    link_unmatched_numeric_calls(pages.len(), index, &mut call_idx, &mut notes);
-    link_unmatched_symbolic_calls(pages.len(), index, &mut call_idx, &mut notes);
     let mut cleaned = merge_and_prune_notes(&ctx, notes);
+    let active_lids: HashSet<&str> = cleaned
+        .iter()
+        .flat_map(|n| n.line_ids.iter().map(String::as_str))
+        .collect();
+    let active_noted_lines: HashSet<usize> = noted_lines
+        .into_iter()
+        .filter(|&k| active_lids.contains(ctx.line(k).id.as_str()))
+        .collect();
+    let mut call_idx = build_call_search_index(&ctx, evidence, index, &cleaned, &active_noted_lines);
+    link_unmatched_numeric_calls(pages.len(), index, &mut call_idx, &mut cleaned);
+    link_unmatched_symbolic_calls(pages.len(), index, &mut call_idx, &mut cleaned);
     sort_same_page_numeric_notes(&mut cleaned);
     cleaned
 }
