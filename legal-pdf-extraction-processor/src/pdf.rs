@@ -122,8 +122,13 @@ pub fn assemble_pdf(
         if poor_layer {
             failed_layer_pages += 1;
         }
-        // A scan's invisible text layer that reads poorly is recognized again.
-        if lines.is_empty() || quality < 0.15 || poor_layer {
+        // A scan's invisible text layer that reads poorly is recognized again,
+        // while a blank page with no image to read has nothing to recognize.
+        let blank_no_image = lines.is_empty()
+            && !scanned_pages.contains(&page_index)
+            && !pictures.contains_key(&number)
+            && reasons.is_none_or(|reasons| reasons.iter().all(|reason| reason == pdf_inspector::OCR_REASON_NO_TEXT));
+        if (!blank_no_image && (lines.is_empty() || quality < 0.15)) || poor_layer {
             weak_pages.insert(page_index);
         }
         source_offset += lines.len();
@@ -431,5 +436,51 @@ mod tests {
         assert_eq!(high[2].text, "\u{2019}ve");
         assert_eq!(high[3].text, "It\u{2019}");
         assert_eq!(high[6].text, "\u{2019}");
+    }
+
+    #[test]
+    fn blank_page_without_images_does_not_require_ocr() {
+        use super::assemble_pdf;
+        use super::geometry::{PageGeometry, PageGeometryMap};
+        use pdf_inspector::{PdfType, PdfTypeResult};
+        use std::collections::BTreeMap;
+
+        let mut geometries = PageGeometryMap::new();
+        let letter = PageGeometry {
+            x0: 0.0,
+            y0: 0.0,
+            raw_width: 612.0,
+            raw_height: 792.0,
+            rotation: 0,
+            width: 612.0,
+            height: 792.0,
+        };
+        geometries.insert(1, ((1, 0), letter));
+        geometries.insert(2, ((2, 0), letter));
+
+        let mut item = make_text_item("This Act may be cited as the Example Act.");
+        item.page = 1;
+        let detection = PdfTypeResult {
+            pdf_type: PdfType::TextBased,
+            page_count: 2,
+            pages_sampled: 2,
+            pages_with_text: 1,
+            confidence: 1.0,
+            title: None,
+            author: None,
+            subject: None,
+            keywords: None,
+            creator: None,
+            producer: None,
+            creation_date: None,
+            mod_date: None,
+            ocr_recommended: false,
+            pages_needing_ocr: vec![2],
+            ocr_reasons_by_page: BTreeMap::from([(2, vec![pdf_inspector::OCR_REASON_NO_TEXT.to_owned()])]),
+        };
+
+        let extracted = assemble_pdf(&geometries, vec![item], Vec::new(), detection).unwrap();
+        assert!(extracted.metadata.pages_needing_ocr.is_empty());
+        assert!(extracted.metadata.scanned_pages.is_empty());
     }
 }
