@@ -6,6 +6,10 @@
 
 // The crates this stage reads, by the names its paths use.
 use legal_pdf_structure_model as model;
+#[cfg(test)]
+extern crate legal_citations;
+#[cfg(test)]
+extern crate legal_citations_data;
 use legal_pdf_rules::text;
 use crate as graph;
 
