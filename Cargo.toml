@@ -20,6 +20,8 @@ legal-structure-lines = { path = "../legal-structure/lines" }
 legal-locator = { path = "../legal-structure/locator" }
 legal-document-query = { path = "../legal-structure/query" }
 legal-structure-features = { path = "../legal-structure/features" }
+legal-citations = { path = "../common-law-cite/crates/legal-citations" }
+legal-citations-data = { path = "../common-law-cite/crates/legal-citations-data" }
 pdf-inspector = { path = "vendor/pdf-inspector", default-features = false }
 
 [features]

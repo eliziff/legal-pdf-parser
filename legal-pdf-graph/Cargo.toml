@@ -13,3 +13,7 @@ legal-pdf-constituents = { path = "../legal-pdf-constituents" }
 pdf-inspector = { workspace = true }
 legal-structure-model = { workspace = true }
 regex = "1.11"
+
+[dev-dependencies]
+legal-citations = { workspace = true }
+legal-citations-data = { workspace = true }

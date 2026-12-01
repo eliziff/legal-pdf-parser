@@ -34,3 +34,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+legal-citations = { workspace = true }
+legal-citations-data = { workspace = true }
+

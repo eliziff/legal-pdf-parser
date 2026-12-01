@@ -1,4 +1,8 @@
 mod error;
+#[cfg(test)]
+extern crate legal_citations;
+#[cfg(test)]
+extern crate legal_citations_data;
 // Word's structure: its numbering derived and the document read and checked (analyze_docx).
 mod docx_lint;
 mod docx_numbering;

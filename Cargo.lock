@@ -1074,6 +1074,8 @@ dependencies = [
 name = "legal-pdf-graph"
 version = "0.1.0"
 dependencies = [
+ "legal-citations",
+ "legal-citations-data",
  "legal-pdf-constituents",
  "legal-pdf-core",
  "legal-pdf-rules",
@@ -1101,6 +1103,8 @@ dependencies = [
  "chrono",
  "diff-match-patch-rs",
  "fancy-regex",
+ "legal-citations",
+ "legal-citations-data",
  "legal-structure",
  "legal-structure-model",
  "libc",
