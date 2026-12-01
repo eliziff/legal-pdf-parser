@@ -312,7 +312,14 @@ pub(crate) fn compute_quote_overlays_for_lists(
         };
         let inner = &rest[first_q.len_utf8()..];
         let close_pos = inner.find(['"', '\u{201D}']);
-        close_pos.is_none_or(|p| p >= inner.len().saturating_sub(6) || p >= 80)
+        close_pos.is_none_or(|p| {
+            let after_close = inner[p + inner[p..].chars().next().map_or(1, char::len_utf8)..].trim();
+            p >= inner.len().saturating_sub(6)
+                || p >= 80
+                || after_close.starts_with(['(', '['])
+                || (!after_close.is_empty()
+                    && after_close.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
     };
     let ends_mid_sentence = |t: &str| -> bool {
         let trimmed = t.trim();
@@ -347,10 +354,10 @@ pub(crate) fn compute_quote_overlays_for_lists(
                 return false;
             }
             let reg = REGIONS[usize::from(unit.region)];
-            if reg == "quote" && !is_list_unit[u] {
+            if reg == "quote" {
                 return true;
             }
-            if reg == "quote" || reg == "list_item" {
+            if reg == "list_item" {
                 let t = unit_text(u);
                 return starts_quoted_after_marker(&t);
             }
@@ -382,18 +389,26 @@ pub(crate) fn compute_quote_overlays_for_lists(
                 let pu = ordered_active[p];
                 let pu_txt = unit_text(pu);
                 let prev_non_closing = !ends_with_closing_quote(&pu_txt);
+                let starts_lower_after_marker = is_paren_subclause(&t)
+                    && t.split_once(')')
+                        .and_then(|(_, after)| after.trim_start().chars().next())
+                        .is_some_and(char::is_lowercase);
                 is_effective_quote[pu]
                     && (ends_mid_sentence(&pu_txt)
                         || (prev_non_closing && is_paren_subclause(&t))
+                        || starts_lower_after_marker
                         || (!is_lowercase_cont
                             && (reg == "quote"
                                 || (is_list_unit[pu] && prev_non_closing))))
             });
-            let next_q = !is_lowercase_cont
-                && ordered_active.get(pos + 1).is_some_and(|&nu| {
-                    is_effective_quote[nu]
-                        && (reg == "quote" || !is_list_unit[nu] || ends_mid_sentence(&t))
-                });
+            let next_q = ordered_active.get(pos + 1).is_some_and(|&nu| {
+                let is_retro_sub = is_paren_subclause(&t)
+                    && !ends_with_closing_quote(&t)
+                    && is_list_unit[nu]
+                    && is_effective_quote[nu];
+                let reg_ok = !is_lowercase_cont && (reg == "quote" || !is_list_unit[nu] || ends_mid_sentence(&t));
+                is_effective_quote[nu] && (reg_ok || is_retro_sub)
+            });
             if prev_mid_q || next_q {
                 emit_quote_for_list[u] = true;
                 is_effective_quote[u] = true;
@@ -598,7 +613,7 @@ pub(crate) fn strip_spurious_indented_and_bib_quotes(
             }
         }
 
-        // Branch 1: Tiny lowercase wrapped fragment (<=3 words) after non-terminated prose/heading.
+        // Branch 1: Tiny lowercase wrapped fragment (<=3 words) after non-terminated prose/heading/quote/list.
         if !spurious
             && qt.split_whitespace().count() <= 3
             && qt.chars().next().is_some_and(char::is_lowercase)
@@ -606,9 +621,25 @@ pub(crate) fn strip_spurious_indented_and_bib_quotes(
             && prev_same.is_some_and(|p| {
                 matches!(
                     p.kind,
-                    NodeKind::Prose | NodeKind::Paragraph | NodeKind::Heading
+                    NodeKind::Prose
+                        | NodeKind::Paragraph
+                        | NodeKind::Heading
+                        | NodeKind::Quote
+                        | NodeKind::ListItem
                 )
             })
+        {
+            spurious = true;
+        }
+
+        // Strip `:quote` overlays on numbered outline items sandwiched between Section headings.
+        if !spurious
+            && is_overlay
+            && prev_same.is_some_and(|p| p.kind == NodeKind::Section)
+            && visible_indices
+                .get(vi + 1)
+                .is_some_and(|&ni2| structure.nodes[ni2].kind == NodeKind::Section)
+            && qt.chars().next().is_some_and(|c| c.is_ascii_digit())
         {
             spurious = true;
         }

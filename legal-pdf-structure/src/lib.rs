@@ -58,7 +58,7 @@ use std::path::Path;
 /// Bumping this re-interprets cached `.pack.gz` extractions into updated structure JSON without re-extracting PDFs;
 /// base PDF extraction is separately versioned by `EXTRACTION_CACHE_SCHEMA`. Never a fingerprint of the source:
 /// a change that reads the same (a speed fix, a timer, a rename) keeps every kept parse.
-pub const STRUCTURE_VERSION: &str = "27";
+pub const STRUCTURE_VERSION: &str = "30";
 
 pub use furniture::page_evidence;
 pub use model::regions::{stream_of, REGIONS};
@@ -122,10 +122,11 @@ pub fn derive_with_pdf(
     doc: Option<&Doc>,
     pdf_bytes: Option<&[u8]>,
 ) -> Result<StructureOutput> {
-    let parsed = parse(pages, separators, outline, &identity)?;
+    let (parsed, geometry) = parse(pages, separators, outline, &identity)?;
     legal_pdf_core::profile::measure("derive.finish", || finish(
         pages,
         parsed,
+        Some(geometry),
         &identity,
         None,
         doc,
@@ -167,7 +168,7 @@ pub fn parse(
     separators: &[Option<f64>],
     outline: &[PdfOutlineEntry],
     identity: &StructureIdentity,
-) -> Result<Parsed> {
+) -> Result<(Parsed, model::Geometry)> {
     use legal_pdf_core::profile::measure;
     if separators.len() != pages.len() {
         return Err(Error::Message(
@@ -225,18 +226,21 @@ pub fn parse(
                 (slot.index(), line.text.clone(), line.size)
             })
             .collect();
-        Ok(Parsed {
-            slots,
-            evidence,
-            fences,
-            runs,
-            notes,
-            decision,
-            blocks,
-            table,
-            diagnostics,
-            repaired,
-        })
+        Ok((
+            Parsed {
+                slots,
+                evidence,
+                fences,
+                runs,
+                notes,
+                decision,
+                blocks,
+                table,
+                diagnostics,
+                repaired,
+            },
+            geometry,
+        ))
     })
 }
 
@@ -258,6 +262,7 @@ pub struct DecisionView<'a> {
 pub fn finish(
     pages: &mut [Page],
     parsed: Parsed,
+    geometry: Option<model::Geometry>,
     identity: &StructureIdentity,
     inspect: Option<&dyn Fn(DecisionView)>,
     doc: Option<&Doc>,
@@ -279,8 +284,8 @@ pub fn finish(
     } = parsed;
     let (slots, evidence, runs) = (&mut slots, &evidence, &runs);
     // Each page's measures and columns as the parse read them: a page's boxes and type, which no repair changes.
-    let geometry =
-        &legal_pdf_core::profile::tally("finish.geometry", || model::Geometry::of(pages));
+    let geometry = &geometry
+        .unwrap_or_else(|| legal_pdf_core::profile::tally("finish.geometry", || model::Geometry::of(pages)));
     let views =
         legal_pdf_core::profile::tally("finish.views", || LineView::all(evidence, &fences, &table));
     // DOC's reading where it is given, read off the pages as they came, before this reading writes and orders them.

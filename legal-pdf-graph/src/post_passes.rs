@@ -228,8 +228,22 @@ pub(crate) fn run_post_passes(
         );
         crate::frontmatter::strip_frontmatter_abstract_quotes(structure, index, &page_spans);
         crate::frontmatter::demote_front_back_license_boilerplate(structure, index, &page_spans);
+        crate::frontmatter::demote_front_back_author_bios(structure, index, &page_spans);
         crate::lists_quotes::tag_early_epigraph_quotes(structure, index, &page_spans);
+    } else if structure.doc_type.as_deref() == Some("transcript")
+        && !structure
+            .nodes
+            .iter()
+            .any(|n| n.role == Some(PrimaryRole::Title))
+    {
+        crate::frontmatter::rescue_and_merge_titles(
+            structure,
+            index,
+            &page_spans,
+            first_big_body_start,
+        );
     }
+    promote_outline_series_headings(structure, index, &page_spans);
     crate::lists_quotes::strip_spurious_indented_and_bib_quotes(
         structure,
         index,
@@ -698,7 +712,7 @@ fn merge_stranded_marker_and_split_headings(
         if pa.is_empty() || pa != pb {
             continue;
         }
-        // Case 1: Same-baseline stranded outline marker prose (`"2."`, `"II."`, `"A."`) + unnumbered Heading (`"FACTS"`).
+        // Case 1: Same-baseline stranded outline marker prose (`"2."`, `"II."`, `"A."`, `"III"`, `"V:"`) + unnumbered Heading (`"FACTS"`).
         if matches!(a.kind, NodeKind::Prose | NodeKind::Paragraph)
             && b.kind == NodeKind::Heading
             && a.line_ids.len() == 1
@@ -707,9 +721,11 @@ fn merge_stranded_marker_and_split_headings(
             let at = at_owned.trim();
             let bt_owned = heading_text_str(&st, b);
             let bt = bt_owned.trim();
-            let valid_marker = (2..=7).contains(&at.chars().count())
+            let valid_marker = ((2..=7).contains(&at.chars().count())
                 && at.ends_with(['.', ')'])
-                && legal_structure_model::headings::classify_heading_series(&format!("{at} Heading")).is_some();
+                && legal_structure_model::headings::classify_heading_series(&format!("{at} Heading")).is_some())
+                || ((1..=6).contains(&at.chars().count())
+                    && legal_structure_model::headings::is_ascii_roman(at.trim_end_matches(':'), true));
             let same_baseline = a
                 .line_ids
                 .first()
@@ -1066,13 +1082,181 @@ fn merge_split_prose_nodes(structure: &mut DocumentStructure, index: &PdfTextInd
             root_idx = Some(ni);
         }
     }
-    if merge_drop.iter().any(|&d| d) {
+        if merge_drop.iter().any(|&d| d) {
         let mut di = 0usize;
         structure.nodes.retain(|_| {
             let keep = !merge_drop[di];
             di += 1;
             keep
         });
+    }
+}
+
+/// Promotes unpromoted outline-series `Prose`/`Paragraph` nodes (`I. ...`, `A. ...`, `a. ...`, `1. ...`,
+/// including letter-spaced small-caps headings) to `NodeKind::Heading` when matching an existing document
+/// outline series or clear Title-Case/ALL-CAPS `UpperRoman`/`UpperAlpha` formatting.
+fn promote_outline_series_headings(
+    structure: &mut DocumentStructure,
+    index: &PdfTextIndex,
+    page_spans: &[(usize, usize, usize)],
+) {
+    use legal_structure_model::headings::{classify_heading_series, HeadingSeries};
+    const DANGLING_END_WORDS: &[&str] = &[
+        "the", "a", "an", "of", "to", "in", "for", "with", "on", "at", "by", "from", "as", "or",
+        "and", "any", "that", "which", "is", "are", "be", "not", "best",
+    ];
+    let _ = (index, page_spans);
+    let st = ScalarText::new(&structure.text);
+    let (parent_ids, quote_overlay_bases) = collect_node_relations(&structure.nodes);
+    let mut existing_discriminants = HashSet::new();
+    for n in &structure.nodes {
+        if n.kind == NodeKind::Heading {
+            let ht = heading_text_str(&st, n);
+            if let Some((ser, _)) = classify_heading_series(ht.trim()) {
+                existing_discriminants.insert(std::mem::discriminant(&ser));
+            }
+        }
+    }
+    let vis_nodes: Vec<usize> = structure
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            !matches!(
+                n.kind,
+                NodeKind::Page | NodeKind::Footnote | NodeKind::Endnote | NodeKind::Row | NodeKind::Cell
+            ) && !matches!(
+                n.role,
+                Some(PrimaryRole::Furniture | PrimaryRole::PageLabel | PrimaryRole::LineLabel)
+            ) && !n.id.ends_with(":quote")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut promote_idxs: Vec<usize> = Vec::new();
+    for (vi, &ni) in vis_nodes.iter().enumerate() {
+        let n = &structure.nodes[ni];
+        if !matches!(n.kind, NodeKind::Prose | NodeKind::Paragraph)
+            || matches!(
+                n.role,
+                Some(
+                    PrimaryRole::Title
+                        | PrimaryRole::Furniture
+                        | PrimaryRole::PageLabel
+                        | PrimaryRole::LineLabel
+                )
+            )
+            || n.grammar.as_deref() == Some("contents")
+            || n.grammar.as_deref() == Some("epigraph")
+            || n.id.ends_with(":quote")
+            || parent_ids.contains(&n.id)
+            || quote_overlay_bases.contains(&n.id)
+        {
+            continue;
+        }
+        let s_owned = node_text_str(&st, n);
+        let tr = s_owned.trim();
+        let clen = tr.chars().count();
+        if !(4..=140).contains(&clen)
+            || tr.lines().count() > 2
+            || tr.starts_with('(')
+            || tr.ends_with([',', ';', ':'])
+            || tr.to_ascii_lowercase().contains("http")
+            || crate::headings::looks_like_doc_author_byline(tr)
+        {
+            continue;
+        }
+        let Some((series, tok)) = classify_heading_series(tr) else {
+            continue;
+        };
+        let rest_after_tok = &tr[tok.len()..];
+        let rest_no_delim = rest_after_tok.strip_prefix(['.', ')']).unwrap_or(rest_after_tok);
+        if !rest_no_delim.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        if matches!(tok.as_str(), "Q" | "A") && rest_after_tok.trim_start().starts_with(':') {
+            continue;
+        }
+        if tr.ends_with('.') && (clen > 55 || tr.split_whitespace().count() > 8) {
+            continue;
+        }
+        let after_tok = tr[tok.len()..].trim_start_matches(['.', ')', ' ', '\t']);
+        if after_tok.is_empty()
+            || after_tok.starts_with(['"', '\u{201C}', '\u{00AB}'])
+            || after_tok.chars().filter(|c| c.is_alphabetic()).count() < 2
+            || !after_tok.chars().next().is_some_and(char::is_uppercase)
+            || after_tok.starts_with("v. ")
+            || after_tok.starts_with("c. ")
+            || after_tok.contains(", ed.,")
+        {
+            continue;
+        }
+        let alpha_words: Vec<&str> = after_tok
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .collect();
+        if alpha_words.is_empty() || (tr.ends_with('?') && alpha_words.len() > 8) {
+            continue;
+        }
+        let last_word = tr
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .trim_end_matches(|c: char| !c.is_alphabetic())
+            .to_ascii_lowercase();
+        if DANGLING_END_WORDS.contains(&last_word.as_str()) {
+            continue;
+        }
+        let prev_mid_sentence = vi.checked_sub(1).is_some_and(|pi| {
+            let pn = &structure.nodes[vis_nodes[pi]];
+            matches!(pn.kind, NodeKind::Prose | NodeKind::Paragraph) && {
+                let pt = node_text_str(&st, pn);
+                let ptr = pt.trim();
+                !ptr.is_empty()
+                    && !ptr.ends_with([
+                        '.', '?', '!', ':', ';', '\u{201D}', '\u{00BB}', ')', '"',
+                    ])
+            }
+        });
+        let next_lowercase_cont = vis_nodes.get(vi + 1).is_some_and(|&nxi| {
+            let nn = &structure.nodes[nxi];
+            matches!(nn.kind, NodeKind::Prose | NodeKind::Paragraph)
+                && node_text_str(&st, nn)
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_lowercase)
+        });
+        if prev_mid_sentence || next_lowercase_cont {
+            continue;
+        }
+        let has_matching_doc_series =
+            existing_discriminants.contains(&std::mem::discriminant(&series));
+        let is_all_caps = !after_tok.chars().any(char::is_lowercase);
+        let is_title_case = alpha_words
+            .iter()
+            .filter(|w| w.chars().next().is_some_and(char::is_uppercase))
+            .count()
+            * 2
+            >= alpha_words.len();
+        let heading_cased = is_all_caps
+            || is_title_case
+            || (clen <= 55 && alpha_words.len() <= 7 && !tr.ends_with(['.', '?', '!']));
+        let is_major_styled = matches!(
+            series,
+            HeadingSeries::UpperRoman(_) | HeadingSeries::UpperAlpha(_)
+        ) && (is_all_caps || is_title_case);
+        if (has_matching_doc_series && heading_cased) || is_major_styled {
+            promote_idxs.push(ni);
+        }
+    }
+    for ni in promote_idxs {
+        let n = &mut structure.nodes[ni];
+        n.kind = NodeKind::Heading;
+        n.role = None;
+        n.heading_range = Some(n.range.clone());
+        if n.level.is_none() {
+            n.level = Some(1);
+        }
     }
 }
 

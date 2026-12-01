@@ -105,6 +105,7 @@ pub(crate) fn is_non_heading_caption_or_speaker(text: &str) -> bool {
     }
     if (2..=4).contains(&trimmed.len())
         && trimmed.chars().all(|c| c.is_ascii_alphabetic())
+        && !legal_structure_model::headings::is_ascii_roman(trimmed, true)
         && !matches!(lower.as_str(), "law" | "act" | "art" | "one" | "two" | "ten" | "end")
         && trimmed.chars().filter(|c| c.is_uppercase()).count() >= 2
         && !trimmed.chars().all(|c| c.is_uppercase() && matches!(lower.as_str(), "note" | "part" | "rule" | "case" | "body" | "text"))

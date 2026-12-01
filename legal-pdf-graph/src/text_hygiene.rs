@@ -80,8 +80,13 @@ pub(crate) fn unspaced_outline_heading_edits(line: &str) -> Vec<(usize, usize, S
     vec![(u16, u16 + 1, ". ".to_owned())]
 }
 
-/// Removes stray internal spaces inside bracketed citation years (`"[ 1966]"` / `"[1966 ]"` -> `"[1966]"`).
+/// Removes stray internal spaces inside bracketed citation years (`"[ 1966]"` / `"[1966 ]"` -> `"[1966]"`),
+/// plus stray horizontal whitespace before commas after alphanumeric tokens and before periods after
+/// legal citation abbreviations (`ibid .`, `s .`, `v .`, `S.C.R .`, etc.).
 pub(crate) fn citation_spacing_edits(line: &str) -> Vec<(usize, usize, String)> {
+    const LEGAL_DOT_ABBREVS: &[&str] = &[
+        "v", "s", "ss", "para", "paras", "ibid", "supra", "infra", "s.c.r", "d.l.r", "o.r", "f.c",
+    ];
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -112,8 +117,107 @@ pub(crate) fn citation_spacing_edits(line: &str) -> Vec<(usize, usize, String)> 
                     continue;
                 }
             }
+        } else if matches!(bytes[i], b' ' | b'\t')
+            && i > 0
+            && (i == 0 || !matches!(bytes[i - 1], b' ' | b'\t'))
+        {
+            let mut k = i;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'.' && !line[k + 1..].trim_start().starts_with('.') {
+                let w_start = line[..i]
+                    .rfind(|c: char| !c.is_ascii_alphabetic() && c != '.')
+                    .map_or(0, |p| p + line[p..i].chars().next().map_or(1, char::len_utf8));
+                let tok_low = line[w_start..i].to_ascii_lowercase();
+                if LEGAL_DOT_ABBREVS.contains(&tok_low.as_str()) {
+                    let u_s = utf16_len(&line[..i]);
+                    let u_e = utf16_len(&line[..k]);
+                    out.push((u_s, u_e, String::new()));
+                    i = k;
+                    continue;
+                }
+            } else if k < bytes.len()
+                && bytes[k] == b','
+                && line[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                let u_s = utf16_len(&line[..i]);
+                let u_e = utf16_len(&line[..k]);
+                out.push((u_s, u_e, String::new()));
+                i = k;
+                continue;
+            }
         }
         i += 1;
+    }
+    out
+}
+
+/// Removes stray spaces/tabs after intra-line hyphens between `>=2`-char alpha prefixes and `>=2`-char
+/// lowercase continuations, preserving suspended hyphenated compounds (`pre- and post-`).
+pub(crate) fn broken_hyphenation_edits(line: &str) -> Vec<(usize, usize, String)> {
+    const SUSPENDED_STOPWORDS: &[&str] = &[
+        "and", "or", "nor", "to", "of", "in", "et", "ou", "\u{00E0}", "de", "the", "a", "an",
+        "this", "that", "these", "those", "which", "who", "whom", "whose", "what", "when",
+        "where", "while", "is", "are", "was", "were", "be", "been", "being", "has", "have",
+        "had", "will", "would", "can", "could", "may", "might", "must", "should", "do", "does",
+        "did", "not", "no", "now", "one", "two", "three", "four", "five", "for", "with", "from",
+        "by", "on", "at", "as", "if", "but", "so", "yet", "le", "la", "les",
+    ];
+    let mut out = Vec::new();
+    for (idx, _) in line.match_indices('-') {
+        let before_alpha = line[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphabetic())
+            .count();
+        if before_alpha < 2 {
+            continue;
+        }
+        let after = &line[idx + 1..];
+        let ws_len = after
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if ws_len == 0 {
+            continue;
+        }
+        let left_start = line[..idx]
+            .rfind(char::is_whitespace)
+            .map_or(0, |pos| pos + line[pos..idx].chars().next().map_or(1, char::len_utf8));
+        let left_chunk = &line[left_start..idx];
+        let after_ws = &after[ws_len..];
+        let right_end = after_ws.find(char::is_whitespace).unwrap_or(after_ws.len());
+        let right_chunk = &after_ws[..right_end];
+        if left_chunk.contains('-') || right_chunk.contains('-') {
+            continue;
+        }
+        let left_low = left_chunk.to_ascii_lowercase();
+        let right_low = right_chunk.to_ascii_lowercase();
+        if left_low.contains("http")
+            || left_low.contains("www.")
+            || right_low.contains("http")
+            || right_low.contains("www.")
+        {
+            continue;
+        }
+        let next_word: String = after_ws.chars().take_while(|c| c.is_lowercase()).collect();
+        if next_word.chars().count() < 2 {
+            continue;
+        }
+        let trailing = after_ws[next_word.len()..].chars().next();
+        if trailing.is_some_and(|c| c.is_alphabetic() || c.is_ascii_digit()) {
+            continue;
+        }
+        if SUSPENDED_STOPWORDS.contains(&next_word.as_str()) {
+            continue;
+        }
+        let u_s = utf16_len(&line[..idx + 1]);
+        let u_e = utf16_len(&line[..idx + 1 + ws_len]);
+        out.push((u_s, u_e, String::new()));
     }
     out
 }

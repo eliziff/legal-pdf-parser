@@ -211,7 +211,7 @@ pub(crate) fn link_unmatched_numeric_calls(
                 .or_else(|| {
                     let mut earlier = cands.iter().filter(|(p, r)| {
                         *p <= note_page
-                            && (call_idx.is_endnote_doc || *p + 6 >= note_page)
+                            && (call_idx.is_endnote_doc || *p + 1 >= note_page)
                             && !call_idx.claimed_calls.contains(&(r.start, r.end))
                     });
                     let first = earlier.next()?;
@@ -229,9 +229,10 @@ pub(crate) fn link_unmatched_numeric_calls(
             let mut search_pages: Vec<(usize, bool, bool)> = vec![(note_page, true, false)];
             if let Some(prev_p) = note_page.checked_sub(1) {
                 search_pages.push((prev_p, true, false));
-                let earlier_lo = if call_idx.is_endnote_doc { 0 } else { prev_p.saturating_sub(6) };
-                for earlier_p in (earlier_lo..prev_p).rev() {
-                    search_pages.push((earlier_p, false, false));
+                if call_idx.is_endnote_doc {
+                    for earlier_p in (0..prev_p).rev() {
+                        search_pages.push((earlier_p, false, false));
+                    }
                 }
             }
             if !call_idx.is_endnote_doc && note_page + 1 < pages_len {
@@ -319,7 +320,7 @@ pub(crate) fn link_unmatched_numeric_calls(
                                 .iter()
                                 .collect::<String>()
                                 .parse::<u32>()
-                                .is_ok_and(|y| (1850..=2099).contains(&y))
+                                .is_ok_and(|y| (1000..=2099).contains(&y))
                             && (tn == 5 || !tq[tn - 6].is_ascii_digit());
                         let before_tail: String = before.chars().rev().take(7).collect::<String>().chars().rev().collect();
                         let bchars: Vec<char> = before_tail.chars().collect();
@@ -329,7 +330,10 @@ pub(crate) fn link_unmatched_numeric_calls(
                         });
                         let p_cnt = before.chars().count() - stripped_p.chars().count();
                         let last_two_alpha = {
-                            let mut sc = stripped_p.chars().rev();
+                            let mut sc = stripped_p
+                                .chars()
+                                .rev()
+                                .filter(|c| !matches!(c, '[' | ']'));
                             sc.next().is_some_and(char::is_alphabetic) && sc.next().is_some_and(char::is_alphabetic)
                         };
                         let pct_after_num = stripped_p.ends_with('%')
@@ -416,14 +420,38 @@ pub(crate) fn link_unmatched_numeric_calls(
                                 && matches!(btc[m - 2], '.' | '!' | '?')
                                 && btc[m - 3].is_alphabetic()
                                 && btc[m - 4].is_alphabetic();
+                            let french_guil_end = m >= 3
+                                && btc[m - 1] == '\u{00BB}'
+                                && btc[m - 2].is_alphabetic()
+                                && btc[m - 3].is_alphabetic();
+                            let comma_bracketed_ok = m >= 3
+                                && btc[m - 1] == ','
+                                && btc[m - 2].is_alphabetic()
+                                && btc[m - 3].is_alphabetic()
+                                && target_page == note_page
+                                && linked_bounds
+                                    .get(&num.saturating_sub(1))
+                                    .zip(linked_bounds.get(&(num + 1)))
+                                    .filter(|((_, lo), (hi, _))| num > 1 && lo < hi)
+                                    .is_some_and(|(&(_, lo), &(hi, _))| {
+                                        let u16_s = before.encode_utf16().count();
+                                        let u16_e = u16_s + num_str.encode_utf16().count();
+                                        index
+                                            .global_range(lid, u16_s, u16_e)
+                                            .is_some_and(|r| r.start >= lo && r.end <= hi)
+                                    });
                             let after_clean = after.is_empty()
                                 || after.starts_with(' ')
-                                || after.chars().next().is_some_and(|c| c.is_whitespace());
-                            (ends_sent || ends_quote_sent || ellipsis_ok)
+                                || after.chars().next().is_some_and(|c| c.is_whitespace())
+                                || ((french_guil_end || comma_bracketed_ok)
+                                    && after.starts_with(['.', ',', ';', ':']));
+                            (ends_sent || ends_quote_sent || ellipsis_ok || french_guil_end || comma_bracketed_ok)
                                 && after_clean
-                                && after.trim_start().chars().next().is_none_or(|c| {
-                                    c.is_uppercase() || c == '(' || c == '[' || c == '"' || c == '\u{201C}'
-                                })
+                                && (french_guil_end
+                                    || comma_bracketed_ok
+                                    || after.trim_start().chars().next().is_none_or(|c| {
+                                        c.is_uppercase() || c == '(' || c == '[' || c == '"' || c == '\u{201C}'
+                                    }))
                         };
                         let leading_punct_call_ok = !noted_only && {
                             let bt = before.trim();
@@ -478,7 +506,10 @@ pub(crate) fn link_unmatched_numeric_calls(
                         });
                         let p_cnt = before.chars().count() - stripped_p.chars().count();
                         let last_two_alpha = {
-                            let mut sc = stripped_p.chars().rev();
+                            let mut sc = stripped_p
+                                .chars()
+                                .rev()
+                                .filter(|c| !matches!(c, '[' | ']'));
                             sc.next().is_some_and(char::is_alphabetic) && sc.next().is_some_and(char::is_alphabetic)
                         };
                         let punct_ok = n >= 1
@@ -656,22 +687,22 @@ pub(crate) fn link_unmatched_symbolic_calls(
                         prev_ch.is_some_and(|c| {
                             !syms.contains(&c)
                                 && (c.is_alphanumeric()
-                                    || (c == ' '
+                                    || (c.is_whitespace()
                                         && idx >= 2
                                         && chars_with_pos[..idx]
                                             .iter()
                                             .rev()
-                                            .find(|&&(_, _, pc)| pc != ' ')
+                                            .find(|&&(_, _, pc)| !pc.is_whitespace())
                                             .is_some_and(|&(_, _, pc)| {
                                                 pc.is_alphanumeric()
                                                     || matches!(
                                                         pc,
-                                                        ')' | ']' | '\u{201D}' | '\u{2019}' | '"' | '\'' | '.' | ',' | '?' | '!' | ':'
+                                                        ')' | ']' | '\u{201D}' | '\u{2019}' | '"' | '\'' | '.' | ',' | '?' | '!' | ':' | '\u{00BB}' | '\u{2026}'
                                                     )
                                             }))
                                     || matches!(
                                         c,
-                                        ')' | ']' | '\u{201D}' | '\u{2019}' | '"' | '\'' | '.' | ',' | '?' | '!' | ':'
+                                        ')' | ']' | '\u{201D}' | '\u{2019}' | '"' | '\'' | '.' | ',' | '?' | '!' | ':' | '\u{00BB}' | '\u{2026}'
                                     ))
                         })
                     };
