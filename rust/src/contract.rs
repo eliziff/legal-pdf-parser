@@ -34,6 +34,12 @@ pub struct PdfRequest {
     /// Non-content pages are cleared before structure derivation while preserving physical page numbering.
     #[serde(default, rename = "contentPages", deserialize_with = "selected_pages")]
     pub content_pages: Option<Vec<usize>>,
+    /// Provision locators for outline-guided sparse extraction when `contentPages` is unset.
+    #[serde(default, rename = "targetLocators")]
+    pub target_locators: Option<Vec<String>>,
+    /// Optional instrument name scoping `targetLocators` within consolidated multi-act PDFs.
+    #[serde(default, rename = "targetInstrument")]
+    pub target_instrument: Option<String>,
     pub(crate) supplied_ocr: Option<crate::supplied_ocr::SuppliedOcr>,
     pub id: Option<String>,
     pub(crate) url: Option<String>,
