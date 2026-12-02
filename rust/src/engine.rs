@@ -7,7 +7,7 @@ use legal_pdf_core::{
     decode_gzip_packed, encode_gzip_packed, CacheKind, Error, FailureKind, NoopCache, ParseCache,
     Result,
 };
-use legal_pdf_extraction_processor::{extract_pdf, recognize_pdf, ExtractedPdf};
+use legal_pdf_extraction_processor::{extract_pdf_pages, recognize_pdf, ExtractedPdf};
 #[cfg(feature = "ocr")]
 use legal_pdf_ocr::{OcrOptions, OcrProvider, PreparedOcrProvider};
 #[cfg(feature = "doc")]
@@ -122,8 +122,10 @@ fn cached_rasters(
                 key: keys[n].clone(),
                 reading,
             };
-            if let Ok(encoded) = encode_gzip_packed(&cached, "raster cache") {
-                let _ = cache.put(CacheKind::Raster, &keys[n], &encoded);
+            if cache.is_enabled() {
+                if let Ok(encoded) = encode_gzip_packed(&cached, "raster cache") {
+                    let _ = cache.put(CacheKind::Raster, &keys[n], &encoded);
+                }
             }
             found[n] = Some(cached);
         }
@@ -237,16 +239,18 @@ impl legal_pdf_core::PdfOcrProvider for DeferredOcrProvider<'_> {
                             "OCR returned an unexpected or repeated page".to_owned(),
                         ));
                     };
-                    let encoded = encode_gzip_packed(
-                        &CachedOcrPage {
-                            key: key.clone(),
-                            page: page.clone(),
-                        },
-                        "ocr page cache",
-                    )?;
-                    let put = self.cache.put(CacheKind::OcrPage, &key, &encoded);
-                    if self.require_cache_write {
-                        put.map_err(Error::Message)?;
+                    if self.cache.is_enabled() {
+                        let encoded = encode_gzip_packed(
+                            &CachedOcrPage {
+                                key: key.clone(),
+                                page: page.clone(),
+                            },
+                            "ocr page cache",
+                        )?;
+                        let put = self.cache.put(CacheKind::OcrPage, &key, &encoded);
+                        if self.require_cache_write {
+                            put.map_err(Error::Message)?;
+                        }
                     }
                     results.push(page);
                 }
@@ -309,16 +313,18 @@ impl legal_pdf_core::PdfOcrProvider for DeferredOcrProvider<'_> {
             .expect("OCR runtime initialized")
             .read_rendered_region(render, region, scale)
             .map_err(|error| error.failure(FailureKind::OcrRuntime))?;
-        let encoded = encode_gzip_packed(
-            &CachedRegion {
-                key: key.clone(),
-                lines: lines.clone(),
-            },
-            "ocr region cache",
-        )?;
-        let put = self.cache.put(CacheKind::OcrRegion, &key, &encoded);
-        if self.require_cache_write {
-            put.map_err(Error::Message)?;
+        if self.cache.is_enabled() {
+            let encoded = encode_gzip_packed(
+                &CachedRegion {
+                    key: key.clone(),
+                    lines: lines.clone(),
+                },
+                "ocr region cache",
+            )?;
+            let put = self.cache.put(CacheKind::OcrRegion, &key, &encoded);
+            if self.require_cache_write {
+                put.map_err(Error::Message)?;
+            }
         }
         Ok(lines)
     }
@@ -383,6 +389,8 @@ fn cache_key(
     ocr_provider: Option<(&str, &str)>,
     ocr_pages: Option<&[usize]>,
     content_pages: Option<&[usize]>,
+    target_locators: Option<&[String]>,
+    target_instrument: Option<&str>,
     semantic_profile: Option<DetectionProfile>,
     doc_identity: Option<&str>,
 ) -> String {
@@ -400,6 +408,12 @@ fn cache_key(
         "content_pages": content_pages,
         "profile": semantic_profile,
     });
+    if let Some(locators) = target_locators {
+        value["target_locators"] = json!(locators);
+    }
+    if let Some(instrument) = target_instrument {
+        value["target_instrument"] = json!(instrument);
+    }
     // A request naming DOC: its stages and the modes it reads in. One naming none keeps the key it had.
     if let Some(identity) = doc_identity {
         value["structure_provider"] = json!({ "doc": identity, "modes": DOC_PROMOTED });
@@ -902,14 +916,16 @@ fn parsed_pdf(
         Some(bytes),
     )?;
     validate_output_size(&parsed, options)?;
-    let encoded = profile::measure("document_cache_encode", || {
-        encode_gzip_packed(&parsed, "document cache")
-    })?;
-    let put = profile::measure("document_cache_write", || {
-        cache.put(CacheKind::Document, &key, &encoded)
-    });
-    if require_cache_write {
-        put.map_err(Error::Message)?;
+    if cache.is_enabled() {
+        let encoded = profile::measure("document_cache_encode", || {
+            encode_gzip_packed(&parsed, "document cache")
+        })?;
+        let put = profile::measure("document_cache_write", || {
+            cache.put(CacheKind::Document, &key, &encoded)
+        });
+        if require_cache_write {
+            put.map_err(Error::Message)?;
+        }
     }
     // The parse's phases, written once it is read and kept.
     profile::tallied();
@@ -950,10 +966,18 @@ fn reading_identity(
         ocr_pair,
         options.ocr_pages.as_deref(),
         options.content_pages.as_deref(),
+        options.target_locators.as_deref(),
+        options.target_instrument.as_deref(),
         options.profile,
         doc.as_deref(),
     );
-    let prepared = prepared_identity(ocr_pair, options.ocr_pages.as_deref());
+    let prepared = prepared_identity(
+        ocr_pair,
+        options.ocr_pages.as_deref(),
+        options.content_pages.as_deref(),
+        options.target_locators.as_deref(),
+        options.target_instrument.as_deref(),
+    );
     Ok((key, prepared, ocr_identity))
 }
 
@@ -967,7 +991,13 @@ pub fn pages_needing_ocr(bytes: &[u8], options: &PdfRequest) -> Result<Vec<usize
         #[cfg(feature = "ocr")]
         ocr: None,
     };
-    let prepared = prepared_identity(None, options.ocr_pages.as_deref());
+    let prepared = prepared_identity(
+        None,
+        options.ocr_pages.as_deref(),
+        options.content_pages.as_deref(),
+        options.target_locators.as_deref(),
+        options.target_instrument.as_deref(),
+    );
     #[cfg(feature = "fs-cache")]
     {
         let cache_root = options.cache_dir.clone().unwrap_or_else(default_cache_dir);
@@ -1034,9 +1064,26 @@ pub fn kept_extraction(_path: &Path) -> Option<ExtractedPdf> {
 }
 
 /// What a finished extraction is kept under: the extraction's schema and the providers that made it.
-fn prepared_identity(ocr: Option<(&str, &str)>, ocr_pages: Option<&[usize]>) -> String {
-    let identity =
-        serialization_sha256(&("legalpdf.prepared.v1", EXTRACTION_CACHE_SCHEMA, ocr, ocr_pages));
+fn prepared_identity(
+    ocr: Option<(&str, &str)>,
+    ocr_pages: Option<&[usize]>,
+    content_pages: Option<&[usize]>,
+    target_locators: Option<&[String]>,
+    target_instrument: Option<&str>,
+) -> String {
+    let identity = if content_pages.is_some() || target_locators.is_some() || target_instrument.is_some() {
+        serialization_sha256(&(
+            "legalpdf.prepared.v1",
+            EXTRACTION_CACHE_SCHEMA,
+            ocr,
+            ocr_pages,
+            content_pages,
+            target_locators,
+            target_instrument,
+        ))
+    } else {
+        serialization_sha256(&("legalpdf.prepared.v1", EXTRACTION_CACHE_SCHEMA, ocr, ocr_pages))
+    };
     identity[..16.min(identity.len())].to_owned()
 }
 
@@ -1149,7 +1196,14 @@ pub fn recognized_extraction_with_cache(
         None => selected_ocr,
     };
 
-    let mut extracted = profile::measure("extract_pdf", || extract_pdf(bytes))?;
+    let mut extracted = profile::measure("extract_pdf", || {
+        extract_pdf_pages(
+            bytes,
+            options.content_pages.as_deref(),
+            options.target_locators.as_deref(),
+            options.target_instrument.as_deref(),
+        )
+    })?;
     recognize_pdf(
         bytes,
         &mut extracted,
@@ -1165,14 +1219,16 @@ pub fn recognized_extraction_with_cache(
     let rasters = BTreeMap::new();
     finish_recognition(&mut extracted.pages, rasters);
 
-    let encoded = profile::measure("extraction_cache_encode", || {
-        encode_gzip_packed(&extracted, "extraction cache")
-    })?;
-    let put = profile::measure("extraction_cache_write", || {
-        cache.put(CacheKind::Extraction, &extraction_key, &encoded)
-    });
-    if require_cache_write {
-        put.map_err(Error::Message)?;
+    if cache.is_enabled() {
+        let encoded = profile::measure("extraction_cache_encode", || {
+            encode_gzip_packed(&extracted, "extraction cache")
+        })?;
+        let put = profile::measure("extraction_cache_write", || {
+            cache.put(CacheKind::Extraction, &extraction_key, &encoded)
+        });
+        if require_cache_write {
+            put.map_err(Error::Message)?;
+        }
     }
     Ok(extracted)
 }

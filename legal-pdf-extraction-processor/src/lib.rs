@@ -20,7 +20,7 @@ pub use outline::embedded_outline;
 pub use page_labels::embedded_page_labels;
 
 #[cfg(feature = "full")]
-pub use extract::{extract_pdf, pdf_opening, PdfOpening, PdfOpeningPage};
+pub use extract::{extract_pdf, extract_pdf_pages, pdf_opening, PdfOpening, PdfOpeningPage};
 pub use extract::extract_pdf_text_only;
 pub use pdf::{
     add_rect_regions, assemble_pdf, mark_rule_underlines, load_extraction_document, page_geometries, ExtractedPdf,
