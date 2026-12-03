@@ -373,9 +373,9 @@ fn outline_target_pages(
     }
     let mut pages = BTreeSet::<usize>::new();
     for (start_key, end_key) in &ranges {
-        let anchor_idx = anchors.iter().rposition(|(key, _)| key.0 <= start_key.0)?;
+        let anchor_idx = anchors.iter().rposition(|(key, _)| key <= start_key)?;
         let start_page = anchors[anchor_idx].1.saturating_sub(1);
-        let end_page = match anchors.iter().skip(anchor_idx + 1).find(|(key, _)| key.0 > end_key.0) {
+        let end_page = match anchors.iter().skip(anchor_idx + 1).find(|(key, _)| key > end_key) {
             Some((_, next_page)) => (*next_page + 1).min(page_count - 1),
             None => page_count - 1,
         };
@@ -590,7 +590,7 @@ fn parse_body_section_bounds(text: &str, hyphenated: bool) -> Option<(u32, u32)>
 #[cfg(feature = "full")]
 fn section_target_pages(document: &lopdf::Document, page_count: usize, locators: &[String]) -> Option<Vec<usize>> {
     use std::collections::{BTreeSet, HashMap};
-    if page_count <= 30 || locators.is_empty() {
+    if page_count <= 12 || locators.is_empty() {
         return None;
     }
     // Detect Saskatchewan-style hyphenated Part-Section locators (e.g. "6-4", "2-2").
@@ -622,26 +622,38 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
     }
 
     let mid = page_count / 2;
-    let header_probe = |idx: usize| -> Option<(u32, u32)> {
-        document.extract_text(&[idx as u32 + 1]).ok().and_then(|t| parse_header_section_bounds(&t))
-    };
+    let mut text_cache: HashMap<usize, Option<String>> = HashMap::new();
     let use_headers = !hyphenated
         && [mid, mid.saturating_sub(1), (mid + 1).min(page_count - 1)]
             .into_iter()
-            .any(|p| header_probe(p).is_some());
+            .any(|p| {
+                text_cache
+                    .entry(p)
+                    .or_insert_with(|| document.extract_text(&[p as u32 + 1]).ok())
+                    .as_deref()
+                    .and_then(parse_header_section_bounds)
+                    .is_some()
+            });
     let mut cache: HashMap<usize, Option<(u32, u32)>> = HashMap::new();
     let mut probe = |idx: usize| -> Option<(u32, u32)> {
         *cache.entry(idx).or_insert_with(|| {
-            document.extract_text(&[idx as u32 + 1]).ok().and_then(|t| {
+            let text = text_cache
+                .entry(idx)
+                .or_insert_with(|| document.extract_text(&[idx as u32 + 1]).ok());
+            text.as_deref().and_then(|t| {
                 if use_headers {
-                    parse_header_section_bounds(&t)
+                    parse_header_section_bounds(t)
                 } else {
-                    parse_body_section_bounds(&t, hyphenated)
+                    parse_body_section_bounds(t, hyphenated)
                 }
             })
         })
     };
-    let _ = probe(mid).or_else(|| probe(mid.saturating_sub(1))).or_else(|| probe((mid + 1).min(page_count - 1)))?;
+    let _ = probe(mid)
+        .or_else(|| probe(mid.saturating_sub(1)))
+        .or_else(|| probe((mid + 1).min(page_count - 1)))
+        .or_else(|| probe(page_count / 4))
+        .or_else(|| probe((page_count * 3) / 4))?;
 
     let mut pages = BTreeSet::<usize>::new();
     for &(from, to) in &ranges {
