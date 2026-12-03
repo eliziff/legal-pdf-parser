@@ -59,7 +59,7 @@ impl PdfLookupRequest {
             && self.context_blocks <= MAX_CONTEXT
             && self.page.is_none_or(|page| page > 0)
             && self.occurrence.is_none_or(|occurrence| occurrence > 0)
-            && self.instrument.as_deref().is_none_or(|instrument| utf16_len(instrument) <= 200)
+            && self.instrument.as_deref().is_none_or(|instrument| utf16_len(instrument) <= 1000)
     }
 }
 
@@ -353,13 +353,14 @@ where
             Some("The requested structural unit has no exact text".to_owned()),
         );
     }
-    if before
-        .iter()
-        .chain(selected.iter())
-        .chain(after.iter())
-        .map(|unit| utf16_len(&unit.text))
-        .sum::<usize>()
-        > MAX_RETURN_CHARS
+    if (selected.len() > 1 || !before.is_empty() || !after.is_empty())
+        && before
+            .iter()
+            .chain(selected.iter())
+            .chain(after.iter())
+            .map(|unit| utf16_len(&unit.text))
+            .sum::<usize>()
+            > MAX_RETURN_CHARS
     {
         return result(
             input,
