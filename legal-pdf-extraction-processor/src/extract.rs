@@ -22,7 +22,7 @@ pub fn extract_pdf_pages(
     let document = profile::measure("extract.load_document", || processor::load_extraction_document(bytes))?;
     let page_geometries = profile::measure("extract.page_geometry", || processor::page_geometries(&document));
     let embedded_page_labels = processor::embedded_page_labels(&document, page_geometries.len());
-    let outline = processor::embedded_outline(&document);
+    let outline = if pages.is_some() { Vec::new() } else { processor::embedded_outline(&document) };
     let targeted = if pages.is_some() {
         None
     } else {
@@ -554,7 +554,7 @@ fn parse_body_section_bounds(text: &str, hyphenated: bool) -> Option<(u32, u32)>
             let d2 = after_sep.bytes().take_while(u8::is_ascii_digit).count();
             if !(1..=4).contains(&d2) { continue; }
             let tail = &after_sep[d2..];
-            if !(tail.is_empty() || tail.starts_with([' ', '\t', '('])) { continue; }
+            if !(tail.is_empty() || tail.starts_with([' ', '\t', '(', '.'])) { continue; }
             if let (Ok(p), Ok(n)) = (s[..d1].parse::<u32>(), after_sep[..d2].parse::<u32>()) {
                 if (1..=99).contains(&p) && (1..=9999).contains(&n) {
                     nums.push(p * 10_000 + n);
@@ -595,7 +595,7 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
     }
     // Detect Saskatchewan-style hyphenated Part-Section locators (e.g. "6-4", "2-2").
     let mut hyphenated = false;
-    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(locators.len());
+    let mut ranges: Vec<(u32, u32, bool)> = Vec::with_capacity(locators.len());
     for loc in locators {
         let s = loc.trim();
         let d1 = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -609,7 +609,7 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
                     if p > n || tail.starts_with('(') || p <= 30 && n <= 200 {
                         hyphenated = true;
                         let key = p * 10_000 + n;
-                        ranges.push((key, key));
+                        ranges.push((key, key, tail.starts_with('.')));
                         continue;
                     }
                 }
@@ -617,8 +617,8 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
         }
         if hyphenated { return None; }
         let (start, end) = parse_locator_range(loc)?;
-        if start.0 == 0 || end.0 < start.0 || end.0 - start.0 > 80 { return None; }
-        ranges.push((start.0, end.0));
+        if (start.0 == 0 && start.1.is_empty()) || end.0 < start.0 || end.0 - start.0 > 80 { return None; }
+        ranges.push((start.0, end.0, !start.1.is_empty() || !end.1.is_empty()));
     }
 
     let mid = page_count / 2;
@@ -656,7 +656,7 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
         .or_else(|| probe((page_count * 3) / 4))?;
 
     let mut pages = BTreeSet::<usize>::new();
-    for &(from, to) in &ranges {
+    for &(from, to, has_frac) in &ranges {
         let (mut lo, mut hi) = (0usize, page_count - 1);
         let mut best_lo = None;
         while lo <= hi {
@@ -675,11 +675,14 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
         }
         let anchor = best_lo.or_else(|| (lo < page_count).then_some(lo))?;
         let mut end_page = anchor;
+        let max_span = if has_frac { 16 } else { 30 };
         while end_page + 1 < page_count {
             if let Some((_, mx)) = probe(end_page) {
-                if mx >= to { break; }
+                if if has_frac { mx > to } else { mx >= to } { break; }
             }
-            if end_page - anchor >= 30 { return None; }
+            if end_page - anchor >= max_span {
+                if has_frac { break; } else { return None; }
+            }
             end_page += 1;
         }
         let s_page = anchor.saturating_sub(2);
