@@ -661,13 +661,19 @@ fn section_target_pages(document: &lopdf::Document, page_count: usize, locators:
         let mut best_lo = None;
         while lo <= hi {
             let m = lo + (hi - lo) / 2;
-            match probe(m) {
-                Some((mn, _)) if from < mn => {
-                    if m == 0 { break; }
-                    hi = m - 1;
+            let hit = probe(m).map(|b| (m, b)).or_else(|| {
+                (1..=4).find_map(|d| {
+                    (m >= lo + d).then(|| m - d).and_then(|p| probe(p).map(|b| (p, b)))
+                        .or_else(|| (m + d <= hi).then(|| m + d).and_then(|p| probe(p).map(|b| (p, b))))
+                })
+            });
+            match hit {
+                Some((p, (mn, _))) if from < mn => {
+                    if p == 0 { break; }
+                    hi = p - 1;
                 }
-                Some((_, mx)) if from > mx => { lo = m + 1; }
-                Some(_) => { best_lo = Some(m); break; }
+                Some((p, (_, mx))) if from > mx => { lo = p + 1; }
+                Some((p, _)) => { best_lo = Some(p); break; }
                 None => {
                     if m < mid { lo = m + 1; } else if m > 0 { hi = m - 1; } else { break; }
                 }
