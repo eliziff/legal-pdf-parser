@@ -83,8 +83,9 @@ pub(crate) fn page_frame(document: &Document, page_id: ObjectId) -> Result<([f64
         let rect = |key: &[u8]| node.get(key).ok().and_then(|o| document.dereference(o).ok()).and_then(|(_, o)| o.as_array().ok())
             .and_then(|a| (a.len() == 4).then(|| a.iter().map(|v| document.dereference(v).ok().and_then(|(_, v)| number(v))).collect::<Option<Vec<_>>>()).flatten());
         crop = crop.or_else(|| rect(b"CropBox"));
-        media = media.or_else(|| rect(b"MediaBox"));
+        if crop.is_none() { media = media.or_else(|| rect(b"MediaBox")); }
         rotate = rotate.or_else(|| node.get(b"Rotate").ok().and_then(|o| document.dereference(o).ok()).and_then(|(_, o)| o.as_i64().ok()));
+        if crop.is_some() && rotate.is_some() { break; }
         match node.get(b"Parent").and_then(|p| p.as_reference()) { Ok(parent) => node = document.get_dictionary(parent).map_err(lo)?, Err(_) => break }
     }
     let r = crop.or(media).ok_or_else(|| fail("Invalid PDF geometry."))?;
