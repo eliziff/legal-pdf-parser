@@ -71,7 +71,7 @@ pub fn assemble_pdf(
     if geometries.is_empty() {
         return Err(Error::Message("PDF has no pages".to_owned()));
     }
-    let mut by_page: HashMap<u32, Vec<TextLine>> = HashMap::new();
+    let mut by_page: HashMap<u32, Vec<TextLine>> = HashMap::with_capacity(geometries.len());
     items.retain_mut(|item| {
         let is_text = matches!(&item.item_type, ItemType::Text);
         if is_text {
@@ -109,8 +109,9 @@ pub fn assemble_pdf(
     );
     for (&number, &(_, geometry)) in geometries {
         let page_index = usize::try_from(number.saturating_sub(1)).unwrap_or(usize::MAX);
-        let mut lines = Vec::new();
-        for text_line in by_page.remove(&number).unwrap_or_default() {
+        let text_lines = by_page.remove(&number).unwrap_or_default();
+        let mut lines = Vec::with_capacity(text_lines.len());
+        for text_line in text_lines {
             let local_index = lines.len() + 1;
             lines.extend(make_line(text_line, page_index, local_index, source_offset + local_index, geometry.height));
         }
