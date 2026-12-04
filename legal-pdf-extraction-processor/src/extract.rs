@@ -21,7 +21,7 @@ pub fn extract_pdf_pages(
 ) -> Result<ExtractedPdf> {
     let document = profile::measure("extract.load_document", || processor::load_extraction_document(bytes))?;
     let page_geometries = profile::measure("extract.page_geometry", || processor::page_geometries(&document));
-    let embedded_page_labels = processor::embedded_page_labels(&document, page_geometries.len());
+    let embedded_page_labels = if pages.is_some() { Vec::new() } else { processor::embedded_page_labels(&document, page_geometries.len()) };
     let para_only = target_locators.is_some_and(|l| !l.is_empty() && l.iter().all(|s| s.starts_with("para:")));
     let outline = if pages.is_some() || para_only { Vec::new() } else { processor::embedded_outline(&document) };
     let targeted = if pages.is_some() {
