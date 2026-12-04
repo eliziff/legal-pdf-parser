@@ -977,16 +977,13 @@ fn extract_positioned_text_impl<'a>(
                 .map(|it| it.text.trim().chars().count())
                 .filter(|&n| n >= 4)
                 .sum();
-            // Genuine neighboring-page content is cleanly separated from
-            // on-page text. When an off-page item continues an on-page
-            // line (same baseline, near-adjacent x), the coordinates are
-            // artifacts of transforms we mis-model — don't clip those.
-            let straddles = off.iter().any(|o| {
-                items.iter().any(|i| {
-                    !outside(i) && (i.y - o.y).abs() <= 2.0 && (o.x - (i.x + i.width)).abs() <= 10.0
-                })
-            });
-            let coherent = off.len() >= 10 && wordy_chars * 2 >= total_chars.max(1) && !straddles;
+            let coherent = off.len() >= 10
+                && wordy_chars * 2 >= total_chars.max(1)
+                && !off.iter().any(|o| {
+                    items.iter().any(|i| {
+                        !outside(i) && (i.y - o.y).abs() <= 2.0 && (o.x - (i.x + i.width)).abs() <= 10.0
+                    })
+                });
             if bx1 - bx0 >= 72.0 && by1 - by0 >= 72.0 && coherent {
                 let before = items.len();
                 items.retain(|it| !outside(it));

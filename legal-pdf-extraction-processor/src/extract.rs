@@ -56,20 +56,15 @@ pub fn extract_pdf_pages(
         pdf_inspector::structure_tree::StructTree::from_doc(&document)
             .map(|tree| {
                 use pdf_inspector::structure_tree::StructRole;
-                let pages = document.get_pages();
-                let page_numbers = pages.iter().map(|(&number, &id)| (id, number)).collect::<HashMap<_, _>>();
-                let roles = tree
-                    .mcid_to_roles(&pages)
-                    .into_iter()
-                    .flat_map(|(page, roles)| roles.into_iter().map(move |(mcid, role)| ((page.saturating_sub(1) as usize, mcid), role.name().to_owned())))
-                    .collect::<HashMap<_, _>>();
-                let mut blocks = HashMap::<_, (Option<String>, Option<&'static str>)>::new();
-                let mut stack = Vec::<(Option<String>, Option<&'static str>)>::new();
+                let page_numbers = page_geometries.iter().map(|(&number, &(id, _))| (id, number)).collect::<HashMap<_, _>>();
+                let mut roles = HashMap::<(usize, i64), StructRole>::new();
+                let mut blocks = HashMap::<_, (Option<StructRole>, Option<&'static str>)>::new();
+                let mut stack = Vec::<(Option<StructRole>, Option<&'static str>)>::new();
                 for element in tree.flatten() {
                     stack.truncate(element.depth);
                     let inline = matches!(element.role, StructRole::Span | StructRole::Link | StructRole::Annot | StructRole::NonStruct);
                     let heading = if legal_pdf_core::is_heading_role(element.role.name()) {
-                        Some(element.role.name().to_owned())
+                        Some(element.role.clone())
                     } else if inline {
                         stack.last().and_then(|prior| prior.0.clone())
                     } else {
@@ -83,9 +78,11 @@ pub fn extract_pdf_pages(
                         None
                     };
                     for content in element.content_refs {
-                        if let Some(page) = content.page_id.and_then(|id| page_numbers.get(&id)) {
+                        if let Some(&page) = content.page_id.and_then(|id| page_numbers.get(&id)) {
+                            let key = (page.saturating_sub(1) as usize, content.mcid);
+                            roles.entry(key).or_insert_with(|| element.role.clone());
                             blocks
-                                .entry((page.saturating_sub(1) as usize, content.mcid))
+                                .entry(key)
                                 .and_modify(|prior| {
                                     if prior.0 != heading {
                                         prior.0 = None;
@@ -116,17 +113,17 @@ pub fn extract_pdf_pages(
             for span in &mut line.spans {
                 span.structure_role = span.mcid.and_then(|mcid| {
                     let key = (page.index, mcid);
-                    let role = roles.get(&key)?;
+                    let role = roles.get(&key)?.name();
                     // Conflicting enclosing claims cannot reappear through the direct role.
                     let valid = if legal_pdf_core::is_heading_role(role) {
-                        block_roles.get(&key).and_then(|roles| roles.0.as_deref()) == Some(role.as_str())
+                        block_roles.get(&key).and_then(|roles| roles.0.as_ref().map(|r| r.name())) == Some(role)
                     } else {
                         role != "LI" || block_roles.get(&key).and_then(|roles| roles.1) == Some("LI")
                     };
-                    valid.then(|| role.clone())
+                    valid.then(|| role.to_owned())
                 });
             }
-            if let Some(role) = legal_pdf_core::tagged_heading(line, |span| block(span).and_then(|roles| roles.0.as_deref())) {
+            if let Some(role) = legal_pdf_core::tagged_heading(line, |span| block(span).and_then(|roles| roles.0.as_ref().map(|r| r.name()))) {
                 line.source_tag = role.to_owned();
             } else if legal_pdf_core::tagged_line_role(line, |span| block(span).and_then(|roles| roles.1)).is_some() {
                 line.source_tag = "LI".to_owned();
