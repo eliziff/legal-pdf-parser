@@ -68,7 +68,7 @@ pub fn write_annotations(bytes: &[u8], marks: &[AnnotationMark], namespace: &str
         }
     }
     if disarm { disarm_document(&mut update)?; }
-    let mut out = Vec::with_capacity(bytes.len() + 4096);
+    let mut out = Vec::with_capacity(bytes.len() + 4096 + marks.len() * 1024);
     update.save_to(&mut out).map_err(|e| fail(format!("PDF could not be saved: {e}")))?;
     Ok(out)
 }
