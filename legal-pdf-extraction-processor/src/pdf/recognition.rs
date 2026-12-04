@@ -95,7 +95,21 @@ pub(crate) fn recognition_noise(lines: &[Line]) -> f64 {
             continue;
         }
         words += 1;
-        let characters: Vec<char> = word.chars().collect();
+        let mut stack_chars = ['\0'; 32];
+        let mut spill = Vec::new();
+        let mut n_chars = 0usize;
+        for ch in word.chars() {
+            if n_chars < stack_chars.len() && spill.is_empty() {
+                stack_chars[n_chars] = ch;
+                n_chars += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.extend_from_slice(&stack_chars[..n_chars]);
+                }
+                spill.push(ch);
+            }
+        }
+        let characters: &[char] = if spill.is_empty() { &stack_chars[..n_chars] } else { &spill };
         let reject = word.contains('~') && characters.iter().any(|character| character.is_alphanumeric());
         rejects += usize::from(reject);
         let letters = characters.iter().filter(|character| character.is_alphabetic()).count();
@@ -143,11 +157,11 @@ pub(crate) fn recognition_noise(lines: &[Line]) -> f64 {
 /// How poorly a page reads, for choosing between its text layer and its recognition: its
 /// recognition noise, and the share of its words of four letters or more that the other reading
 /// of the document never writes.
-pub(crate) fn reading_score(lines: &[Line], other: &HashSet<String>) -> f64 {
+fn reading_score_with_noise(lines: &[Line], other: &HashSet<String>, noise: f64) -> f64 {
     let words = lines.iter().flat_map(|line| line.text.split(|c: char| !c.is_alphabetic()))
         .filter(|word| word.chars().count() >= 4).collect::<Vec<_>>();
     let foreign = words.iter().filter(|word| !other.contains(&word.to_lowercase())).count();
-    recognition_noise(lines) + if words.is_empty() { 0.0 } else { foreign as f64 / words.len() as f64 }
+    noise + if words.is_empty() { 0.0 } else { foreign as f64 / words.len() as f64 }
 }
 
 /// Whether a page's text reads as recognized prose: under 2.5% of words are recognition noise.
@@ -170,8 +184,8 @@ pub(crate) fn keep_native_layer(
     let count = |ls: &[Line]| ls.iter().map(|line| line.text.split_whitespace().count()).sum::<usize>() as f64;
     let (layer_count, recognized_count) = (count(layer_lines), count(ocr_lines));
     let missing = |own: f64, other: f64| if other > 0.0 { (1.0 - own / other).max(0.0) } else { 0.0 };
-    reading_score(layer_lines, recognized_words) + missing(layer_count, recognized_count)
-        <= reading_score(ocr_lines, layer_words) + missing(recognized_count, layer_count)
+    reading_score_with_noise(layer_lines, recognized_words, layer_noise) + missing(layer_count, recognized_count)
+        <= reading_score_with_noise(ocr_lines, layer_words, ocr_noise) + missing(recognized_count, layer_count)
 }
 
 /// How much printable text a page holds; decoding garbage is pdf-inspector's verdict, folded in
@@ -188,18 +202,34 @@ pub(crate) fn text_quality(lines: &[Line]) -> f64 {
     let mut trailing_whitespace = 0;
     let mut has_text = false;
     for (index, line) in lines.iter().enumerate() {
-        printable_count += printable.find_iter(&line.text).count();
         if index > 0 && has_text {
             trailing_whitespace += 1;
         }
-        for character in line.text.chars() {
-            count += 1;
-            if character.is_whitespace() {
-                trailing_whitespace += usize::from(has_text);
-            } else {
-                trimmed += trailing_whitespace + 1;
-                trailing_whitespace = 0;
-                has_text = true;
+        if line.text.is_ascii() {
+            for &b in line.text.as_bytes() {
+                count += 1;
+                if (0x20..=0x7E).contains(&b) {
+                    printable_count += 1;
+                }
+                if b.is_ascii_whitespace() {
+                    trailing_whitespace += usize::from(has_text);
+                } else {
+                    trimmed += trailing_whitespace + 1;
+                    trailing_whitespace = 0;
+                    has_text = true;
+                }
+            }
+        } else {
+            printable_count += printable.find_iter(&line.text).count();
+            for character in line.text.chars() {
+                count += 1;
+                if character.is_whitespace() {
+                    trailing_whitespace += usize::from(has_text);
+                } else {
+                    trimmed += trailing_whitespace + 1;
+                    trailing_whitespace = 0;
+                    has_text = true;
+                }
             }
         }
     }

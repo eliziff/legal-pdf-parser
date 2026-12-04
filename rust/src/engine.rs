@@ -1217,9 +1217,10 @@ pub fn recognized_extraction_with_cache(
         .unwrap_or_default();
     #[cfg(not(feature = "ocr"))]
     let rasters = BTreeMap::new();
+    let used_ocr = !rasters.is_empty();
     finish_recognition(&mut extracted.pages, rasters);
 
-    if cache.is_enabled() {
+    if cache.is_enabled() && (used_ocr || require_cache_write) {
         let encoded = profile::measure("extraction_cache_encode", || {
             encode_gzip_packed(&extracted, "extraction cache")
         })?;
