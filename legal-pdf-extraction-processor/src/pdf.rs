@@ -90,7 +90,7 @@ pub fn assemble_pdf(
     items.retain(|item| matches!(&item.item_type, ItemType::Text));
     // Pages whose text is all an invisible layer behind a scan: the layer is that scan's earlier
     // recognition.
-    let mut shown_pages = HashSet::new();
+    let mut shown_pages = HashSet::with_capacity(geometries.len());
     let mut layer_pages = HashSet::new();
     for item in items.iter().filter(|item| !item.text.trim().is_empty()) {
         if item.render_mode == Some(3) { layer_pages.insert(item.page); } else { shown_pages.insert(item.page); }
