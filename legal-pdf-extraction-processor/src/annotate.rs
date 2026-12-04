@@ -45,11 +45,19 @@ pub fn write_annotations(bytes: &[u8], marks: &[AnnotationMark], namespace: &str
     if previous.is_encrypted() { return Err(fail("An encrypted PDF cannot be annotated.")); }
     let pages = previous.get_pages();
     let mut update = IncrementalDocument::create_from(bytes.to_vec(), previous);
+    let mut frames = std::collections::HashMap::<ObjectId, ([f64; 4], i64)>::new();
     for mark in marks {
         let highlight = match mark.kind.as_str() { "highlight" => true, "margin" => false, _ => return Err(fail("Invalid PDF annotations.")) };
         for fragment in &mark.fragments {
             let page_id = *pages.get(&fragment.page_number).ok_or_else(|| fail("An annotation refers to a missing PDF page."))?;
-            let (crop, rotation) = page_frame(update.get_prev_documents(), page_id)?;
+            let (crop, rotation) = match frames.get(&page_id) {
+                Some(&frame) => frame,
+                None => {
+                    let frame = page_frame(update.get_prev_documents(), page_id)?;
+                    frames.insert(page_id, frame);
+                    frame
+                }
+            };
             let quads = fragment.rects.iter().map(|rect| quad(*rect, crop, rotation)).collect::<Result<Vec<_>>>()?;
             // Squares cannot express disconnected geometry; one per margin segment.
             let groups: Vec<Vec<[f64; 8]>> = if highlight { vec![quads] } else { quads.into_iter().map(|q| vec![q]).collect() };
