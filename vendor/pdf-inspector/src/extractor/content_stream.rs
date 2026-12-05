@@ -1377,6 +1377,10 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
     let mut current_font = String::new();
     let mut current_font_name = String::new();
     let mut current_font_size: f32 = 12.0;
+    let mut cur_font_width: Option<&FontWidthInfo> = None;
+    let mut cur_type3_scale: f32 = 1.0;
+    let mut cur_type3_y_flip: bool = false;
+    let mut cur_font_base_name: Option<&str> = None;
     let mut text_leading: f32 = 0.0; // TL parameter (in text-space units)
     let mut char_spacing: f32 = 0.0; // Tc parameter (extra spacing per character, unscaled)
     let mut word_spacing: f32 = 0.0; // Tw parameter (extra spacing per space char, unscaled)
@@ -1497,6 +1501,10 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                     current_font = saved.current_font;
                     current_font_name = saved.current_font_name;
                     current_font_size = saved.current_font_size;
+                    cur_font_width = font_widths.get(&current_font);
+                    cur_type3_scale = type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                    cur_type3_y_flip = type3_y_flips.contains(&current_font);
+                    cur_font_base_name = font_base_names.get(&current_font).map(String::as_str);
                 }
             }
             "cm" => {
@@ -1581,6 +1589,10 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                             .get(&current_font)
                             .cloned()
                             .unwrap_or_else(|| current_font.clone());
+                        cur_font_width = font_widths.get(&current_font);
+                        cur_type3_scale = type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                        cur_type3_y_flip = type3_y_flips.contains(&current_font);
+                        cur_font_base_name = font_base_names.get(&current_font).map(String::as_str);
                     }
                     if let Ok(size) = op.operands[1].as_f32() {
                         current_font_size = size;
@@ -1681,7 +1693,7 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                         }
                     }
                     // Advance text matrix regardless of visibility
-                    let w_ts_opt = font_widths.get(&current_font).and_then(|fi| {
+                    let w_ts_opt = cur_font_width.and_then(|fi| {
                         get_operand_bytes(&op.operands[0]).map(|raw| {
                             compute_string_width_ts(
                                 raw,
@@ -1694,16 +1706,15 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                     });
                     let glyph_count = shown_glyph_count(
                         get_operand_bytes(&op.operands[0]),
-                        font_widths.get(&current_font),
+                        cur_font_width,
                     );
-                    let em_ts =
-                        current_font_size * type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                    let em_ts = current_font_size * cur_type3_scale;
                     // Without width metrics the cursor moves by the same
                     // estimate the run's box carries, so following runs do
                     // not pile up on one origin.
                     let estimate_ts = estimated_string_advance_ts(
                         get_operand_bytes(&op.operands[0]),
-                        font_widths.get(&current_font),
+                        cur_font_width,
                         em_ts,
                         char_spacing,
                         word_spacing,
@@ -1731,14 +1742,14 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                             let combined =
                                 multiply_matrices(&rise_adjusted(&text_matrix, text_rise), &ctm);
                             let rendered_size = effective_font_size(current_font_size, &combined)
-                                * type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                                * cur_type3_scale;
                             actual_text_bounds.include(
                                 scaled_run_geometry(
                                     &combined,
                                     w_ts_opt,
                                     estimate_ts,
                                     rendered_size.copysign(current_font_size),
-                                    type3_y_flips.contains(&current_font),
+                                    cur_type3_y_flip,
                                     horizontal_scale,
                                 ),
                                 horizontal_scale,
@@ -1786,7 +1797,7 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                         let (text, glyphs) = extract_fidelity_glyphs(
                             &op.operands[0],
                             &current_font,
-                            font_base_names.get(&current_font).map(String::as_str),
+                            cur_font_base_name,
                             font_cmaps,
                             &font_tounicode_refs,
                             &inline_cmaps,
@@ -1814,7 +1825,7 @@ pub(super) fn extract_page_text_items_with_caches<'a>(
                             extract_text_from_operand(
                                 &op.operands[0],
                                 &current_font,
-                                font_base_names.get(&current_font).map(|s| s.as_str()),
+                                cur_font_base_name,
                                 font_cmaps,
                                 &font_tounicode_refs,
                                 &inline_cmaps,
