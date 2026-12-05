@@ -464,19 +464,23 @@ pub struct PdfClassification {
     pub confidence: f32,
 }
 
+/// Classify an already-loaded `lopdf::Document` without re-parsing raw PDF bytes.
+pub fn classify_pdf_doc(doc: &lopdf::Document, page_count: u32) -> Result<PdfClassification, PdfError> {
+    let detection = detector::detect_from_document(doc, page_count, &DetectionConfig::default())?;
+    Ok(PdfClassification {
+        pdf_type: detection.pdf_type,
+        page_count,
+        pages_needing_ocr: detection.pages_needing_ocr.iter().map(|&p| p - 1).collect(),
+        confidence: detection.confidence,
+    })
+}
+
 /// Classify a PDF from a memory buffer without extracting text.
 /// Returns the PDF type and which pages need OCR (~10-50ms).
 pub fn classify_pdf_mem(buffer: &[u8]) -> Result<PdfClassification, PdfError> {
     validate_pdf_bytes(buffer)?;
     let (doc, page_count) = load_document_from_mem(buffer)?;
-    let detection = detector::detect_from_document(&doc, page_count, &DetectionConfig::default())?;
-    Ok(PdfClassification {
-        pdf_type: detection.pdf_type,
-        page_count,
-        // Convert from 1-indexed to 0-indexed for caller convenience
-        pages_needing_ocr: detection.pages_needing_ocr.iter().map(|&p| p - 1).collect(),
-        confidence: detection.confidence,
-    })
+    classify_pdf_doc(&doc, page_count)
 }
 
 /// The PDF written back out with the `/BBox` of its Form XObjects repaired

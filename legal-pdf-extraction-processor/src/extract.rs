@@ -195,12 +195,16 @@ pub fn pdf_opening(bytes: &[u8]) -> Result<PdfOpening> {
             items: Vec::new(), y: item.y, page: item.page, adaptive_threshold: 0.1,
         }).items.push(item.clone());
     }
+    let classified_ocr = if page_count > 2 {
+        Some(pdf_inspector::classify_pdf_doc(&document, page_count as u32).map_err(processor::pdf::unreadable)?.pages_needing_ocr)
+    } else {
+        None
+    };
     drop(document);
     let extracted = processor::assemble_pdf(&geometries, items, rules, detection)?;
     let mut ocr_pages: BTreeSet<usize> = extracted.metadata.pages_needing_ocr.into_iter().collect();
-    if page_count > 2 {
-        let classified = pdf_inspector::classify_pdf_mem(bytes).map_err(processor::pdf::unreadable)?;
-        ocr_pages.extend(classified.pages_needing_ocr.into_iter().map(|page| page as usize).filter(|&page| page >= 2));
+    if let Some(pages) = classified_ocr {
+        ocr_pages.extend(pages.into_iter().map(|page| page as usize).filter(|&page| page >= 2));
     }
     let pages = extracted.pages.into_iter().map(|page| {
         let margin_text = margins.iter().filter(|((number, ..), _)| *number == page.number)
