@@ -155,6 +155,8 @@ pub fn extract_pdf_text_only(bytes: &[u8]) -> Result<ExtractedPdf> {
 pub struct PdfOpening {
     pub page_count: usize,
     pub pages: Vec<PdfOpeningPage>,
+    pub embedded_page_labels: Vec<Option<String>>,
+    pub pages_needing_ocr: Vec<usize>,
 }
 
 #[cfg(feature = "full")]
@@ -170,10 +172,11 @@ pub struct PdfOpeningPage {
 #[cfg(feature = "full")]
 pub fn pdf_opening(bytes: &[u8]) -> Result<PdfOpening> {
     use pdf_inspector::types::{ItemType, TextLine};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     let document = processor::load_extraction_document(bytes)?;
     let mut geometries = processor::page_geometries(&document);
     let page_count = geometries.len();
+    let embedded_page_labels = processor::embedded_page_labels(&document, page_count);
     let selected = HashSet::from([1, 2]);
     geometries.retain(|number, _| selected.contains(number));
     let ((items, _, _, rules), detection) = pdf_inspector::extract_fidelity_from_doc(&document, Some(&selected))
@@ -192,13 +195,24 @@ pub fn pdf_opening(bytes: &[u8]) -> Result<PdfOpening> {
             items: Vec::new(), y: item.y, page: item.page, adaptive_threshold: 0.1,
         }).items.push(item.clone());
     }
+    drop(document);
     let extracted = processor::assemble_pdf(&geometries, items, rules, detection)?;
+    let mut ocr_pages: BTreeSet<usize> = extracted.metadata.pages_needing_ocr.into_iter().collect();
+    if page_count > 2 {
+        let classified = pdf_inspector::classify_pdf_mem(bytes).map_err(processor::pdf::unreadable)?;
+        ocr_pages.extend(classified.pages_needing_ocr.into_iter().map(|page| page as usize).filter(|&page| page >= 2));
+    }
     let pages = extracted.pages.into_iter().map(|page| {
         let margin_text = margins.iter().filter(|((number, ..), _)| *number == page.number)
             .map(|(_, line)| processor::pdf::assemble_line(line).text).collect::<Vec<_>>().join("\n");
         PdfOpeningPage { page, margin_text }
     }).collect();
-    Ok(PdfOpening { page_count, pages })
+    Ok(PdfOpening {
+        page_count,
+        pages,
+        embedded_page_labels,
+        pages_needing_ocr: ocr_pages.into_iter().collect(),
+    })
 }
 
 #[cfg(feature = "full")]
