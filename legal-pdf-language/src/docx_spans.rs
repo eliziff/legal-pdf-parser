@@ -136,7 +136,7 @@ pub(crate) fn reading<'a>(xml: &str, roots: &'a [Node]) -> (Vec<u16>, Vec<Run<'a
 fn cut(xml: &str, start: usize, end: usize) -> Result<Option<String>> {
     let roots = parse(xml)?;
     let (_, runs) = reading(xml, &roots);
-    if runs.iter().any(|run| run.start < end && run.marks.iter().any(|mark| start < *mark)) {
+    if runs.iter().any(|run| run.marks.iter().any(|&mark| start < mark && mark <= end)) {
         return Ok(None);
     }
     let mut output = xml.to_owned();
@@ -148,6 +148,9 @@ fn cut(xml: &str, start: usize, end: usize) -> Result<Option<String>> {
         for child in run.node.children.iter().filter(|child| child.name != "w:rPr") {
             if child.name != "w:t" {
                 pieces += &format!("{open}{properties}{}</w:r>", &xml[child.start..child.end]);
+                if matches!(child.name.as_str(), "w:tab" | "w:br" | "w:cr") {
+                    at += 1;
+                }
                 continue;
             }
             let text = text_of(xml, child);
