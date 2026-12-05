@@ -364,3 +364,52 @@ pub fn write_docx_spans(bytes: &[u8], units: &[DocxUnit], writes: &[DocxSpanWrit
     }
     Ok(DocxSpansWritten { bytes: crate::docx::write_docx_files(&files)?, written, revisions: writer.revisions })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_docx(paragraph_xml: &str) -> Vec<u8> {
+        let doc = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+             <w:body>{paragraph_xml}</w:body></w:document>"
+        );
+        crate::docx::write_docx_files(&[("word/document.xml".to_owned(), doc.into_bytes())]).unwrap()
+    }
+
+    #[test]
+    fn edits_before_and_after_tab_in_same_run_succeed_while_crossing_tab_refuses() {
+        // One <w:r> containing "dangers", then <w:tab/>, then "tail".
+        let bytes = minimal_docx("<w:p><w:r><w:t>dangers</w:t><w:tab/><w:t>tail</w:t></w:r></w:p>");
+        let unit = DocxUnit { id: "body:0".to_owned(), text: "dangers\ttail".to_owned(), path: Some(vec![0]) };
+
+        // 1. Edit before the tab (0..7 "dangers" -> "danger") — previously returned written=[false].
+        let before = write_docx_spans(&bytes, std::slice::from_ref(&unit), &[DocxSpanWrite {
+            unit_id: "body:0".to_owned(), start: 0, end: 7, expected: "dangers".to_owned(),
+            edit: DocxEdit::Replace { replacement: "danger".to_owned() },
+        }], "Beaver").unwrap();
+        assert_eq!(before.written, vec![true]);
+        let (_, parts) = open(&before.bytes).unwrap();
+        assert!(parts[0].contains("<w:delText>dangers</w:delText>"));
+        assert!(parts[0].contains("<w:t>danger</w:t>"));
+        assert!(parts[0].contains("<w:tab/>"));
+
+        // 2. Edit after the tab (8..12 "tail" -> "end") — previously mis-cut because `at` skipped <w:tab/>.
+        let after = write_docx_spans(&bytes, std::slice::from_ref(&unit), &[DocxSpanWrite {
+            unit_id: "body:0".to_owned(), start: 8, end: 12, expected: "tail".to_owned(),
+            edit: DocxEdit::Replace { replacement: "end".to_owned() },
+        }], "Beaver").unwrap();
+        assert_eq!(after.written, vec![true]);
+        let (_, parts) = open(&after.bytes).unwrap();
+        assert!(parts[0].contains("<w:delText>tail</w:delText>"));
+        assert!(parts[0].contains("<w:t>end</w:t>"));
+
+        // 3. Edit that actually crosses the tab (5..10 "rs\tta") is still refused.
+        let crossing = write_docx_spans(&bytes, std::slice::from_ref(&unit), &[DocxSpanWrite {
+            unit_id: "body:0".to_owned(), start: 5, end: 10, expected: "rs\tta".to_owned(),
+            edit: DocxEdit::Replace { replacement: "x".to_owned() },
+        }], "Beaver").unwrap();
+        assert_eq!(crossing.written, vec![false]);
+    }
+}
