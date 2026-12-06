@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "legalocr INPUT.pdf|INPUT.png|IMAGES.json [--model-pack DIR] [--runtime LIBRARY] [--backend auto|cpu|directml|cuda] [--tier balanced|quality|fast|turbo|extreme] [--pages 1,3-5] [--render-pages 1,3-5] [--render-out DIR] [--output FILE] [--repeat 1..7]
+const USAGE: &str = "legalocr INPUT.pdf|INPUT.png|IMAGES.json [--model-pack DIR] [--runtime LIBRARY] [--backend auto|cpu|directml|cuda] [--tier balanced|quality|fast|turbo|extreme] [--pages 1,3-5] [--render-pages 1,3-5] [--render-out DIR] [--output FILE] [--format text|json] [--repeat 1..7]
 Phase timings: set LEGALPDF_PHASE_TIMING.";
 
 fn parse_pages_spec(spec: &str, total: usize) -> Result<Vec<usize>> {
@@ -83,7 +83,8 @@ fn run() -> Result<()> {
         detect_separator: false,
         ..Default::default()
     };
-    let mut output = None;
+    let mut output: Option<PathBuf> = None;
+    let mut format: Option<String> = None;
     let mut repeat = 1;
     let mut pages_spec: Option<String> = None;
     let mut render_pages_spec: Option<String> = None;
@@ -96,6 +97,7 @@ fn run() -> Result<()> {
             Some("--model-pack") => options.model_pack = Some(value.into()),
             Some("--runtime") => options.runtime = Some(value.into()),
             Some("--output") => output = Some(PathBuf::from(value)),
+            Some("--format") => format = Some(text.to_ascii_lowercase()),
             Some("--pages") => pages_spec = Some(text.into_owned()),
             Some("--render-pages") => render_pages_spec = Some(text.into_owned()),
             Some("--render-out") => render_out = Some(PathBuf::from(value)),
@@ -193,14 +195,31 @@ fn run() -> Result<()> {
     let configuration = serde_json::to_value(engine.configuration())?;
     let identity = engine.identity().to_owned();
     let startup_seconds = startup.elapsed().as_secs_f64();
-    let mut recognize = || -> Result<serde_json::Value> {
+    let want_text = match format.as_deref() {
+        Some("text" | "txt" | "md") => true,
+        Some("json") => false,
+        Some(other) => return Err(Error::Message(format!("unknown format '{other}'; expected text or json"))),
+        None => output
+            .as_ref()
+            .and_then(|p| p.extension().and_then(|s| s.to_str()))
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("md")),
+    };
+    let mut recognize = || -> Result<(serde_json::Value, Vec<(usize, Vec<String>)>)> {
         Ok(match &source {
-            Source::Pdf(requests) => serde_json::to_value(engine.extract_pages(&bytes, requests)?)?,
-            Source::Images(images) => serde_json::to_value(engine.recognize_images(images)?)?,
+            Source::Pdf(requests) => {
+                let res = engine.extract_pages(&bytes, requests)?;
+                let txt = res.iter().map(|p| (p.page_index + 1, p.lines.iter().map(|l| l.text.clone()).collect())).collect();
+                (serde_json::to_value(&res)?, txt)
+            }
+            Source::Images(images) => {
+                let res = engine.recognize_images(images)?;
+                let txt = res.iter().enumerate().map(|(i, lines)| (i + 1, lines.iter().map(|l| l.text.clone()).collect())).collect();
+                (serde_json::to_value(&res)?, txt)
+            }
         })
     };
     let first = Instant::now();
-    let mut pages = recognize()?;
+    let (mut pages, mut text_pages) = recognize()?;
     let first_document_seconds = first.elapsed().as_secs_f64();
     legal_pdf_core::profile::tallied();
     let mut runs = vec![first_document_seconds];
@@ -208,7 +227,7 @@ fn run() -> Result<()> {
         runs.clear();
         for _ in 0..repeat {
             let begin = Instant::now();
-            pages = recognize()?;
+            (pages, text_pages) = recognize()?;
             runs.push(begin.elapsed().as_secs_f64());
             legal_pdf_core::profile::tallied();
         }
@@ -217,13 +236,23 @@ fn run() -> Result<()> {
     sorted.sort_by(f64::total_cmp);
     let seconds = sorted[sorted.len() / 2];
     let count = pages.as_array().map_or(0, Vec::len);
-    let document = serde_json::json!({"runtime":configuration,"identity":identity,"startup_seconds":startup_seconds,"first_document_seconds":first_document_seconds,"runs":runs,"seconds":seconds,"pages_per_second":count as f64/seconds,"pages":pages});
     let mut writer: Box<dyn Write> = match output {
         Some(path) => Box::new(std::fs::File::create(&path).map_err(|error| Error::io(path, error))?),
         None => Box::new(std::io::stdout().lock()),
     };
-    serde_json::to_writer(&mut writer, &document)?;
-    writer.write_all(b"\n").map_err(|error| Error::Message(error.to_string()))?;
+    if want_text {
+        for (page_num, lines) in &text_pages {
+            writeln!(writer, "[Physical page {page_num}]").map_err(|e| Error::Message(e.to_string()))?;
+            for line in lines {
+                writeln!(writer, "{line}").map_err(|e| Error::Message(e.to_string()))?;
+            }
+            writeln!(writer).map_err(|e| Error::Message(e.to_string()))?;
+        }
+    } else {
+        let document = serde_json::json!({"runtime":configuration,"identity":identity,"startup_seconds":startup_seconds,"first_document_seconds":first_document_seconds,"runs":runs,"seconds":seconds,"pages_per_second":count as f64/seconds,"pages":pages});
+        serde_json::to_writer(&mut writer, &document)?;
+        writer.write_all(b"\n").map_err(|error| Error::Message(error.to_string()))?;
+    }
     Ok(())
 }
 fn main() {
