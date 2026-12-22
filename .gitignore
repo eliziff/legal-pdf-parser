@@ -56,3 +56,4 @@ sym_shape_infer_temp.onnx
 /tools/gen_word_class.py
 /tools/grammar_differential.py
 /tools/grammar_recall.py
+AGENTS.md
